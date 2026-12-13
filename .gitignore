@@ -1,0 +1,16 @@
+# 构建产物与二进制：本仓库只发源码
+tools/secrets-editor/secretctl
+tools/secrets-editor/*.app/
+tools/secrets-editor/AppIcon.icns
+tools/secrets-editor/AppIcon.iconset/
+
+# 第三方厂商图标：版权归各厂商，不在本仓库分发
+tools/secrets-editor/VendorIcons/
+
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc
+
+# 本地配置与日志
+*.log

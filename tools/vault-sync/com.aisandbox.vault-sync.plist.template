@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 模板：安装前把 __HOME__ 替换为本机用户主目录，例：sed "s|__HOME__|$HOME|g" -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.aisandbox.vault-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>__HOME__/.config/aisandbox/sync_vault.sh</string>
+    <string>--quiet</string>
+  </array>
+  <key>WatchPaths</key>
+  <array>
+    <string>__HOME__/.config/aisandbox/vault-src.kdbx</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+</dict>
+</plist>
