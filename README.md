@@ -8,7 +8,7 @@ macOS 上的个人密钥管理工具：把 API key、令牌等敏感值存进登
 - **env-inject** — 登录时把全部密钥注入 launchd 环境；逐条容错，从不把「跳过」当成功。
 - **vault-sync** — 把 KDBX 主库单向镜像到本地只读副本，带 sha256 校验与 dataless 轮询。
 
-App 版本：2.73.0（build 156）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
+App 版本：2.74.0（build 158）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
 
 ## 仓库范围
 
@@ -54,6 +54,21 @@ sh build_secretmgr.sh
 脚本会编译 `SecretManager.swift`、生成图标（缺 `AppIcon.icns` 时用 `gen_icon.swift` 现生成）、跑 `--selftest`、ad-hoc 签名，然后**安装到 `/Applications/密钥管家.app` 并启动**。旧实例会先被优雅退出；备份落在 `$SECRETMGR_BACKUP_DIR`（默认 `~/.config/aisandbox/binary-backups`，只留最近 10 份）。不想自动拉起时用 `NO_RELAUNCH=1`。
 
 图标资源未随仓库分发：`gen_icon.swift` 可重新生成 `AppIcon.iconset` 与 `.icns`。
+
+### 启动即锁与锁定态（v2.74.0）
+
+冷启动直接进锁定态：工具栏整条收起、侧栏/列表/详情从辅助功能树摘除，只留提示与「解锁」按钮；
+锁定期间**不加载**受保护列表（`refresh()` 在 `locked` 时直接返回，解锁通过后才拉 `secretcli list`）。
+锁定页的「解锁」按钮不挂默认动作——实测冷启动约 7 秒后系统会激活一次默认按钮，会把锁定页直接解开。
+
+分类或搜索一变就收敛选择：详情目标、编辑态、多选勾选都会回落到当前可见列表；某分类 0 项时列表与详情同时真空态。
+验收辅助：`MGR_UNLOCKED=1` 启动即视为已解锁（只跳过锁定标志，明文查看仍要认证一次），默认关闭。
+
+### 搜索框（v2.74.0）
+
+改用无原生放大镜的 `NSTextField`，放大镜与清除钮由 SwiftUI 侧排版：图标 → 6pt → 文字 → 清除钮，
+文字不再压在图标上；`NSSearchField` 在无边框玻璃态把系统图标画进文本矩形，且 `searchTextRect`／`drawingRect`
+都改不动编辑态正文，故整体替换。AX 标识仍是 `mgrSearchField`。
 
 ### Dock-less（v2.73.0）
 

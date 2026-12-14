@@ -51,8 +51,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleName</key><string>密钥管家</string>
 	<key>CFBundleDisplayName</key><string>密钥管家</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>2.73.0</string>
-	<key>CFBundleVersion</key><string>156</string>
+	<key>CFBundleShortVersionString</key><string>2.74.0</string>
+	<key>CFBundleVersion</key><string>158</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key><string>27.0</string>
 	<key>LSMultipleInstancesProhibited</key><true/>
