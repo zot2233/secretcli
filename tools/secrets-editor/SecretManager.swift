@@ -4062,7 +4062,10 @@ final class MenuBarController: NSObject {
         }
         item = it
         // 自检落点：证明状态栏项确实建成（无屏幕权限时也能核对）
-        let stamp = "ok pid=\(getpid()) item=\(item != nil) at=\(Int(Date().timeIntervalSince1970))"
+        // v2.73.0：戳里带上激活策略，复核 Dock-less 是否真的生效（accessory＝无 Dock 瓦片）
+        let pol = NSApp.activationPolicy()
+        let polName = pol == .accessory ? "accessory" : (pol == .regular ? "regular" : "prohibited")
+        let stamp = "ok pid=\(getpid()) item=\(item != nil) policy=\(polName) at=\(Int(Date().timeIntervalSince1970))"
         let path = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox/secretmgr.menubar.txt")
         try? FileManager.default.createDirectory(
             atPath: (path as NSString).deletingLastPathComponent,
@@ -4222,7 +4225,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// v2.3：用户主动要过窗口（Dock/菜单）后，启动期的隐藏拍不再执行
     var userAskedWindow = false
 
+    /// v2.73.0（用户令 2026-12-14「我的 secretcli 不要出现在底部 dock」）：agent 化。
+    /// Dock 里不再有瓦片，窗口仍可成为 key window 正常接收键盘与点击，菜单栏 🌍 照旧常驻。
+    /// 双保险：Info.plist 的 LSUIElement（挡住启动瞬间的 Dock 瓦片）＋ 这里显式 setActivationPolicy，
+    /// 后者兜住「不经 .app 直接跑二进制」的自检/开发场景（那时 Info.plist 不参与）。
+    /// 代价是 macOS 的平台约束、非本改动可绕：agent 应用不占菜单栏、不进 Cmd+Tab。
+    /// 窗口入口＝菜单栏 🌍 →「打开密钥管家窗口」，或 `open -a 密钥管家`（重开走 applicationShouldHandleReopen）。
+    static func enforceDocklessPolicy() {
+        guard NSApp.activationPolicy() != .accessory else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        AppDelegate.enforceDocklessPolicy()          // 尽早设，避免首帧前出现 Dock 瓦片
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.enforceDocklessPolicy()          // SwiftUI 建窗后再确保一次（bundle 内外都成立）
         MenuBarController.shared.install()          // v2.1：恢复 🌍 状态栏项（右键快捷添加）
         // v2.24：恢复「启动即出主窗」——v2.1 的菜单栏优先模式会让用户点开 App 却看不到界面；
         // 菜单栏 🌍 照旧挂。确实只想挂菜单栏时用 MGR_MENUBAR_ONLY=1。
@@ -4275,14 +4294,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 关窗不退出：菜单栏常驻（v2.1）
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// 点 Dock 图标＝打开主窗（窗口可能在启动时就被收起）
+    /// v2.73.0：不再有 Dock 图标；`open -a 密钥管家`／Finder 双击已运行实例走这里打开主窗（窗口可能在启动时就被收起）
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         MenuBarController.shared.openMainWindow()
         return true
     }
 
     /// v2.1（用户令「修改去 GUI」）：启动只驻菜单栏，主窗不自动弹。
-    /// 取窗口：点菜单栏「打开密钥管家窗口」、点 Dock 图标，或启动前 `MGR_SHOW_WINDOW=1`（截图／验收用）。
+    /// 取窗口：点菜单栏「打开密钥管家窗口」、「打开已运行实例」（open -a），或启动前 `MGR_SHOW_WINDOW=1`（截图／验收用）。
     private func hideMainWindowIfNeeded() {
         guard ProcessInfo.processInfo.environment["MGR_MENUBAR_ONLY"] == "1",
               WindowConfigurator.captureMode == false,

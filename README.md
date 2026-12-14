@@ -8,7 +8,7 @@ macOS 上的个人密钥管理工具：把 API key、令牌等敏感值存进登
 - **env-inject** — 登录时把全部密钥注入 launchd 环境；逐条容错，从不把「跳过」当成功。
 - **vault-sync** — 把 KDBX 主库单向镜像到本地只读副本，带 sha256 校验与 dataless 轮询。
 
-App 版本：2.72.1（build 155）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
+App 版本：2.73.0（build 156）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
 
 ## 仓库范围
 
@@ -54,6 +54,21 @@ sh build_secretmgr.sh
 脚本会编译 `SecretManager.swift`、生成图标（缺 `AppIcon.icns` 时用 `gen_icon.swift` 现生成）、跑 `--selftest`、ad-hoc 签名，然后**安装到 `/Applications/密钥管家.app` 并启动**。旧实例会先被优雅退出；备份落在 `$SECRETMGR_BACKUP_DIR`（默认 `~/.config/aisandbox/binary-backups`，只留最近 10 份）。不想自动拉起时用 `NO_RELAUNCH=1`。
 
 图标资源未随仓库分发：`gen_icon.swift` 可重新生成 `AppIcon.iconset` 与 `.icns`。
+
+### Dock-less（v2.73.0）
+
+「密钥管家.app」以 agent 身份运行：`Info.plist` 里 `LSUIElement=true`，`AppDelegate` 再显式
+`NSApp.setActivationPolicy(.accessory)` 兜底。因此**运行期间底部 Dock 里没有它的瓦片**——
+不是把图标改透明，而是 LaunchServices 从一开始就不为本进程建 Dock 瓦片。
+
+窗口能力不变：能打开、能点、能键入、能关闭（关窗不退出）。入口有三个——
+
+- 菜单栏 🌍 →「打开密钥管家窗口」（主入口）
+- 终端 `open -a 密钥管家`，或 Finder／Spotlight 双击已在跑的实例（走 `applicationShouldHandleReopen`）
+- 右键菜单栏 🌍 →「快捷添加密钥…」
+
+平台代价（agent 应用的固有属性，非本改动可绕）：不占应用菜单栏、不进 ⌘Tab。
+`~/.config/aisandbox/secretmgr.menubar.txt` 的自检戳会写 `policy=accessory`，可用于无 GUI 复核。
 
 ## 用法
 

@@ -51,11 +51,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleName</key><string>密钥管家</string>
 	<key>CFBundleDisplayName</key><string>密钥管家</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>2.72.1</string>
-	<key>CFBundleVersion</key><string>155</string>
+	<key>CFBundleShortVersionString</key><string>2.73.0</string>
+	<key>CFBundleVersion</key><string>156</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key><string>27.0</string>
 	<key>LSMultipleInstancesProhibited</key><true/>
+	<!-- v2.73.0（用户令 2026-12-14）：agent 化——跑起来底部 Dock 不出现本 App 的瓦片。
+	     不是把图标改透明，而是让 LaunchServices 从启动起就不为本进程建 Dock 瓦片；
+	     窗口仍能开/切/关，菜单栏 🌍 常驻作入口（源码里另有 setActivationPolicy(.accessory) 兜底）。 -->
+	<key>LSUIElement</key><true/>
 	<key>CFBundleLocalizations</key>
 	<array><string>en</string><string>zh_CN</string></array>
 	<key>NSHighResolutionCapable</key><true/>
