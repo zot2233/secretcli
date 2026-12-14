@@ -202,6 +202,35 @@ func itemExists(_ key: String) -> Bool {
     die("钥匙串查询失败：OSStatus \(st)", 6)
 }
 
+/// 稳定信任锚（2026-12-13 免弹修复）：
+/// 旧行为＝SecItemAdd 不传 kSecAttrAccess，钥匙串落「绑定创建者 cdhash」的默认 ACL；
+/// 每次重编 cdhash 变，逐条重新弹「输入 login 钥匙串密码」。
+/// 新行为＝创建时显式传入 SecAccess，信任的是「本程序安装路径」这一稳定锚点，
+/// 同一路径下的重新编译版本继续被信任；前提是本二进制已用固定自签身份签名
+/// （见 tools/secrets-editor/build_secretctl.sh），签名身份变化会让路径锚点失效。
+/// 明文查看的认证门不在钥匙串层，而在 GUI（SecretManager.swift 的 withValueAuth，
+/// LAContext.deviceOwnerAuthentication，可 Apple Watch／Touch ID／登录密码，会话内缓存一次）。
+func selfTrustPath() -> String? {
+    if let p = ProcessInfo.processInfo.environment["AISANDBOX_TRUSTED_APP_PATH"], !p.isEmpty {
+        return p
+    }
+    guard let argv0 = CommandLine.arguments.first, !argv0.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: argv0).resolvingSymlinksInPath()
+    guard FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+    return url.path
+}
+
+func makeTrustedAccess(_ label: String) -> SecAccess? {
+    guard let path = selfTrustPath() else { return nil }
+    var trusted: SecTrustedApplication?
+    guard SecTrustedApplicationCreateFromPath(path, &trusted) == errSecSuccess,
+          let t = trusted else { return nil }
+    var access: SecAccess?
+    guard SecAccessCreate(label as CFString, [t] as CFArray, &access) == errSecSuccess,
+          let a = access else { return nil }
+    return a
+}
+
 func writeData(_ key: String, _ data: Data) {
     let (st, stage) = withLock { () -> (OSStatus, String) in
         var retry = 0
@@ -216,6 +245,10 @@ func writeData(_ key: String, _ data: Data) {
                 var add = q
                 add.removeValue(forKey: kSecMatchSearchList as String)
                 if let kc = loadExplicitKC() { add[kSecUseKeychain as String] = kc }
+                // 免弹锚点：显式 ACL 绑定安装路径，而不是隐式绑定本次构建的 cdhash
+                if let acc = makeTrustedAccess("\(service)/\(key)") {
+                    add[kSecAttrAccess as String] = acc
+                }
                 add[kSecValueData as String] = data
                 let s2 = SecItemAdd(add as CFDictionary, nil)
                 if s2 == errSecSuccess { return (errSecSuccess, "add") }
@@ -452,11 +485,15 @@ case "migrate-from-login":
         guard let d = dOpt else { failed += 1; out("READFAIL\t\(k)\tstatus=\(readStatus)"); continue }
         let s = sha8(d)
         guard let tgt = target else { die("内部错误：缺目标库", 6) }
-        let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+        var add: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                   kSecAttrService as String: service,
                                   kSecAttrAccount as String: k,
                                   kSecValueData as String: d,
                                   kSecUseKeychain as String: tgt]
+        // 免弹锚点：迁移进目标库的条目同样绑定安装路径，而不是本次构建的 cdhash
+        if let acc = makeTrustedAccess("\(service)/\(k)") {
+            add[kSecAttrAccess as String] = acc
+        }
         var st = withLock { SecItemAdd(add as CFDictionary, nil) }
         if st == errSecDuplicateItem {
             // C-14：快照之后出现的真实冲突也必须尊重 --overwrite

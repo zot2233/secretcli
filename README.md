@@ -30,8 +30,19 @@ tools/vault-sync/       KDBX 单向下行同步 + launchd 模板
 
 ### 1. 后端 secretctl
 
+推荐用 `build_secretctl.sh`：编译后用**固定自签身份**签名，钥匙串条目才有稳定的
+designated requirement（否则 ad-hoc 签名绑的是每次构建都变的 cdhash，重编后逐条重弹
+「输入 login 钥匙串密码」；新写入的条目还会显式绑定「程序安装路径」这一 ACL 锚点）。
+
 ```sh
 cd tools/secrets-editor
+sh build_secretctl.sh                     # 默认输出 ./secretctl
+```
+
+身份名默认 `aisandbox-codesigning`，可用 `SECRETCTL_SIGN_IDENTITY` 覆盖；本机没有该证书时
+脚本会明确报错。只想要一个能跑的二进制、不在意弹框时，可以退回：
+
+```sh
 swiftc -O -o secretctl secretctl.swift
 ```
 
@@ -106,7 +117,7 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.vault-sync.plist.templat
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
-| `AISANDBOX_KCH_SERVICE` | 钥匙串服务名 | `aisandbox-secrets` |
+| `AISANDBOX_KCH_SERVICE` | 钥匙串服务名 | `aisandbox-secrets.v2` |
 | `AISANDBOX_ALLOW_PAIRS` | 放行 `pairs` 内部接口 | 未设（拒绝） |
 | `AISANDBOX_LAUNCHCTL` | launchctl 路径（自测可替身） | `/bin/launchctl` |
 | `AISANDBOX_EXPORT_DIR` | 加密导出目录 | `~/.config/aisandbox/exports` |
@@ -123,10 +134,15 @@ GUI 另接受一组 `MGR_*` 调试开关（抓图、强制窗口尺寸、只挂�
 - 值不进 argv：`set` 走 stdin 或 600 临时件；`get` 走 stdout。
 - 不打印明文：`lens` 只报长度，日志只记键名与长度。
 - 写入后回读校验；回读失败如实返回非 0，不谎报成功。
+- 钥匙串条目创建时显式写入 ACL（信任本程序安装路径），配合固定自签身份，重编后不再逐条弹
+  login 钥匙串密码；明文查看的认证门在 GUI 侧（`withValueAuth`，Touch ID／Apple Watch／登录密码）。
 - `*_MASTER` 主密码类只入库、不注入环境。
 - 注入失败不清空已有环境（全灭保护）；本轮读不到的键保留旧值。
 - 删除前先做 age 加密备份，备份成功才删。
 - 临时件 600，`trap` 清理；导出目录与镜像 `umask 077`。
+
+服务名说明：免弹修复默认落到 `aisandbox-secrets.v2`，与旧条目（`aisandbox-secrets`）互不覆盖；
+旧库用 `secretcli --service aisandbox-secrets ...` 仍可读写。
 
 残留窗口（已知）：`launchctl setenv` 只能经 argv 传值，同用户进程可读；这是 Apple 接口限制，见 `secret_store.sh` 头注释。
 

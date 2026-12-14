@@ -2743,7 +2743,7 @@ enum SidebarFeature {
 /// v2.67.2（用户令 2026-12-12 23:33「犯错库要全部注入」）：犯错库注入面。
 /// 机制核实结论（本应用「已注入」原有语义）＝`secretcli status <KEY>` rc 0 即「条目存在＝已注入」，
 /// 密钥仓服务名为 aisandbox-secrets（27 条）。
-/// 犯错库（AI_sync/projectmemory/记忆总册.md，ERRTAG 条目 748 条去重）不在该仓内，
+/// 外部记忆总册（Markdown，条目按 ERRTAG id 去重；不在本仓内，路径由 SECRETMGR_MEMORY_BOOK 指定）不在该仓内，
 /// 故按「能覆盖全部条目 + 界面上能看到注入状态」落成独立服务 aisandbox-memory：
 /// 每条一个钥匙串条目（键＝规范化 ERRTAG id，值＝该节 base64 单行），逐条存在即逐条已注入；
 /// 不混进 27 把密钥、不做 launchctl setenv、不进任何环境变量、不进备份导出。

@@ -26,7 +26,8 @@
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN="$HERE/secretctl"
-SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets}"
+# 2026-12-13 免弹迁移：条目已迁到 .v2（创建时写入稳定信任 ACL，重编不再逐条弹框）
+SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
 KC=""
 QUIET=0
 # 注入清单：只记本工具真正注入过的键名（P2-3：删除时只清清单内的名字，绝不碰公共变量）
