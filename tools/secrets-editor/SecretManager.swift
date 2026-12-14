@@ -146,6 +146,18 @@ struct KeyMeta: Codable {
 }
 
 /// v2.8：首屏加载门——首次 lens 拉取完成前不展示主窗（避免空窗先亮、内容后到造成的整屏位移观感）
+/// v2.74.0 诊断：把启动与锁定关键节点追加到 ~/.config/aisandbox/secretmgr.boot.log（只含状态，不含键值）
+enum Boot {
+    static func log(_ s: String) {
+        let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let line = "pid=\(getpid()) \(s) at=\(Int(Date().timeIntervalSince1970))\n"
+        let f = (dir as NSString).appendingPathComponent("secretmgr.boot.log")
+        if let h = FileHandle(forWritingAtPath: f) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+        else { try? line.write(toFile: f, atomically: true, encoding: .utf8) }
+    }
+}
+
 enum LoadGate {
     static var firstLoadDone = false
 }
@@ -1288,7 +1300,9 @@ struct KeyRow: Identifiable {
 @MainActor
 final class VM: ObservableObject {
     @Published var rows: [KeyRow] = []
-    @Published var filter = ""
+    @Published var filter = "" {
+        didSet { pruneSelectionForCurrentView() }   // v2.74.0：搜索词一变即清掉不在当前列表里的详情/勾选
+    }
     @Published var busy = false
     @Published var toast: String? = nil
     @Published var showAdd = false
@@ -1298,7 +1312,14 @@ final class VM: ObservableObject {
     @Published var addName = ""
     @Published var addValue = ""
     @Published var confirmDelete = false
-    @Published var locked = false          // v1.3：打开不要密码（用户令）；只手动锁定
+    /// v2.74.0（用户令 2026-12-14：启动即锁，锁定态不得露出旧数据、也不得先加载再锁）：
+    /// 冷启动直接进锁定态；解锁通过后才按需拉列表（refresh 在 locked 时直接返回）。
+    @Published var locked = true {
+        didSet {
+            guard oldValue != locked else { return }
+            Boot.log("locked -> \(locked)")
+        }
+    }
     @Published var valueAuthOK = false     // 看／复制明文需先过一次系统验证（Apple Watch／密码）
     // v2.66.2（用户令「edit 这个直接变成 save」）：编辑态与保存请求上提到 VM，供工具栏按钮切换文案
     @Published var editingActive = false
@@ -1307,7 +1328,9 @@ final class VM: ObservableObject {
     @Published var sortAsc = true
     @Published var sortKey: SortKey = .name
     @Published var listError: String? = nil   // P2-8：列表读取失败时保留旧表并显式标错，不再伪装成空库
-    @Published var category: Category = .all
+    @Published var category: Category = .all {
+        didSet { pruneSelectionForCurrentView() }   // v2.74.0：切分类即清掉上一分类的详情/勾选/编辑态
+    }
     @Published var detailKey: String? = nil {
         didSet { NotificationCenter.default.post(name: .mgrDetailChanged, object: nil) }   // R1：标题栏联动着色
     }
@@ -1346,6 +1369,19 @@ final class VM: ObservableObject {
     private var notifyTokens: [NSObjectProtocol] = [] // BE-03：块式观察者必须持有 token，否则观察者会失效
 
     init() {
+        // v2.74.0 验收开关（默认关闭，出货行为仍是「启动即锁」）：
+        // MGR_UNLOCKED=1 仅用于本机 GUI 验收——不弹生物识别也能看到「解锁后」的分类/列表/搜索态。
+        // 它只跳过 locked 标志，不动 valueAuthOK：明文查看仍要认证一次。
+        if ProcessInfo.processInfo.environment["MGR_UNLOCKED"] == "1" { locked = false }
+        // v2.74.0 诊断（留存，便于无 GUI 复核锁定口径）：启动时把 locked 与相关开关落一行
+        do {
+            let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox")
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let line = "pid=\(getpid()) locked=\(locked) unlockedEnv=\(ProcessInfo.processInfo.environment["MGR_UNLOCKED"] ?? "-") at=\(Int(Date().timeIntervalSince1970))\n"
+            let f = (dir as NSString).appendingPathComponent("secretmgr.boot.log")
+            if let h = FileHandle(forWritingAtPath: f) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+            else { try? line.write(toFile: f, atomically: true, encoding: .utf8) }
+        }
         // BE-28：共存红标落盘（只含键名，0600），重启后仍能提示改名未完成
         coexist = CoexistStore.load()
         let nc = NotificationCenter.default
@@ -1450,6 +1486,15 @@ final class VM: ObservableObject {
     func invertSelection() {
         let names = Set(filtered.map(\.id))
         for i in rows.indices where names.contains(rows[i].id) { rows[i].selected.toggle() }
+    }
+
+    /// v2.74.0（用户报 2026-12-14：Not in keychain 0 items 仍显示 bigmodelsearchstd 详情、按钮停在 Save）：
+    /// 分类/搜索一变，就把详情目标、编辑态、多选勾选收回到当前可见列表内；0 项时三者同时归零（真空态）。
+    func pruneSelectionForCurrentView() {
+        let ids = Set(filtered.map(\.id))
+        if let k = detailKey, !ids.contains(k) { detailKey = nil }
+        if detailKey == nil { editingActive = false }
+        if !selectedNames.isEmpty && !Set(selectedNames).isSubset(of: ids) { clearSelection() }
     }
 
     func clearSelection() {
@@ -1812,7 +1857,21 @@ final class VM: ObservableObject {
 
     /// 系统统一身份验证：Mac 密码／触控 ID／Apple Watch，按本机配置由系统提供。
     /// M9：authing 守卫——验证面板还开着时再点「解锁」无效，防叠弹/重入
+    /// v2.74.0：解锁只认真实鼠标手势。实测冷启动约 10 秒后会有一次非用户来源的按钮激活
+    /// （SwiftUI 默认按钮／外部 AXPress），不设这道闸时「启动即锁」会被自动解开。
+    func requestUnlock() {
+        let ev = NSApp.currentEvent
+        let mouseDown = (NSEvent.pressedMouseButtons & 0x1) != 0
+        let clickLike = ev?.type == .leftMouseUp || ev?.type == .leftMouseDown || ev?.type == .leftMouseDragged
+        guard mouseDown || clickLike else {
+            Boot.log("requestUnlock ignored: no mouse gesture (eventType=\(ev.map { String(describing: $0.type) } ?? "nil"))")
+            return
+        }
+        authenticate()
+    }
+
     func authenticate() {
+        Boot.log("authenticate() entered")
         guard !authing else { return }
         authing = true
         authError = nil
@@ -1935,6 +1994,7 @@ final class VM: ObservableObject {
         authError = nil
         valueAuthOK = false
         authing = false
+        editingActive = false     // v2.74.0：锁定即退出编辑态，工具栏不留「保存」
         locked = true
     }
 
@@ -1942,6 +2002,8 @@ final class VM: ObservableObject {
     /// BE-02：逐键 `status` 全部放后台队列（不再在主线程同步起 N 个子进程，窗口不再冻结）；
     /// BE-07：三态如实上报；BE-09：代次令牌，旧结果作废；mergeRows 保留勾选／显示态／值。
     func refresh() {
+        // v2.74.0（用户令：锁定期间不得加载受保护列表/详情，解锁后再按需要加载）
+        if locked { return }
         refreshGen += 1
         let gen = refreshGen
         busy = true
@@ -2848,6 +2910,8 @@ struct ContentView: View {
         // v2.65.3：隐藏工具栏会把红绿灯一起弄没（实测），回退；改用截图取证后再定结构改法
         // v2.63.6（用户令「把侧边栏的回缩功能去掉、不准变化侧边栏」）：工具栏侧栏开关移除＋列宽锁死
         .toolbar(removing: .sidebarToggle)
+        // v2.74.0：锁定态整条工具栏收起——锁定页不得露出排序/添加/Edit/搜索框等可操作控件
+        .toolbar(vm.locked ? .hidden : .visible, for: .windowToolbar)
         .navigationSplitViewColumnWidth(min: UIAlign.sidebarWidth, ideal: UIAlign.sidebarWidth, max: UIAlign.sidebarWidth)
         // v2.68.5（AX 时序实测：滚动区 0.6–1.8s 为 @0,0/卡片 @11,12，2.0s 数据加载后才变 @0,52）：
         // 真因是窗口工具栏在首帧尚未安装，安全区顶 inset 缺失。改在 applyLock 里首帧即建好 NSToolbar，
@@ -2957,6 +3021,9 @@ struct ContentView: View {
         // v2.64.1（用户令 2026-12-12 18:0x「密码界面的切换动画太快，放慢一倍避免闪」）：0.15→0.30
         .animation(.easeInOut(duration: 0.30), value: vm.detailKey)
         .allowsHitTesting(!vm.busy && !vm.locked)
+        // v2.74.0：锁定态把底层（侧栏/列表/详情）整片从辅助功能树里摘掉——
+        // 只覆盖不摘除时，VoiceOver／AX 仍能读到并按下被盖住的按钮。
+        .accessibilityHidden(vm.locked)
         .overlay {
             if vm.busy {
                 ProgressView(L("处理中…", "Working…"))   // v2.70.5（挑刺 #21）：忙碌遮罩文案漏本地化
@@ -2981,7 +3048,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            vm.refresh()   // v1.3：打开不要密码，直接进列表；看值才验证
+            if !vm.locked { vm.refresh() }   // v2.74.0：启动即锁，解锁后才拉列表
             loadMemoryStatus()   // v2.67.2：后台读犯错库注入覆盖率（不阻塞首屏）
             // v2.64.6（用户令「search 只有点了才会变蓝」）：启动不抢焦点，蓝框只在点击后出现
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -3089,11 +3156,11 @@ struct ContentView: View {
         .accessibilityLabel(UiL("添加", "Add"))
     }
 
-    /// B″（2026-12-12）：内容层原生 `NSSearchField`——原生搜索控件 + 自绘玻璃容器。
-    /// 前两条路线（`.searchable`／`NSSearchField` 放 `ToolbarItem`）在 macOS 27.3 均折叠成放大镜按钮（回执 §20.38）；
-    /// 本件挂在内容层 overlay 内、不交给工具栏，故不触发系统折叠；AX 标识仍为 `mgrSearchField`。
-    /// 2026-12-12：首响应者上报——点中即报 focused（不依赖 controlTextDidBeginEditing）
-    final class FocusReportingSearchField: NSSearchField {
+    /// v2.73.1（用户报 2026-12-14「这种搜索图标的不应该留出空来吗」）：
+    /// 改用无原生放大镜的 NSTextField（NSSearchField 在无边框玻璃态会把系统放大镜画在文本矩形里、
+    /// 且 searchTextRect／drawingRect 都改不动编辑态正文），放大镜与清除钮改由 SwiftUI 侧排版，
+    /// 间距由 HStack 保证——文字永远从图标之后开始。AX 标识仍为 mgrSearchField（保持既有验收口径）。
+    final class FocusReportingTextField: NSTextField {
         var onFocus: ((Bool) -> Void)?
         override func becomeFirstResponder() -> Bool {
             let ok = super.becomeFirstResponder()
@@ -3106,42 +3173,47 @@ struct ContentView: View {
             return ok
         }
     }
+
     struct NativeSearchBar: NSViewRepresentable {
         @Binding var text: String
         var placeholder: String = "搜索"
         @Binding var focused: Bool
         func makeCoordinator() -> Coordinator { Coordinator(text: $text, focused: $focused) }
-        func makeNSView(context: Context) -> NSSearchField {
-            let f = FocusReportingSearchField()
-            f.placeholderString = placeholder
-            f.delegate = context.coordinator
-            f.sendsWholeSearchString = false
-            f.sendsSearchStringImmediately = true
-            f.focusRingType = .none
-            f.controlSize = .regular
-            f.font = .systemFont(ofSize: 13)
+        func makeNSView(context: Context) -> NSTextField {
+            let f = FocusReportingTextField()
+            f.isEditable = true
+            f.isSelectable = true
             f.isBordered = false
             f.drawsBackground = false
+            f.isBezeled = false
+            f.focusRingType = .none
             f.usesSingleLineMode = true
-            // v2.63.7：isBordered=false 时原生放大镜与占位文字重叠（实测「S」被圈盖住），
-            // 去掉原生图标，改由外层 SwiftUI 画一枚；仍是「单搜索图标」。
-            (f.cell as? NSSearchFieldCell)?.searchButtonCell = nil
+            f.lineBreakMode = .byTruncatingTail
+            f.font = .systemFont(ofSize: 13)
+            f.cell?.isScrollable = true
+            f.cell?.wraps = false
+            // 占位文字用次级色，和前版 NSSearchField 观感一致
+            f.placeholderAttributedString = NSAttributedString(
+                string: placeholder,
+                attributes: [.foregroundColor: NSColor.placeholderTextColor, .font: NSFont.systemFont(ofSize: 13)])
+            f.delegate = context.coordinator
             f.setAccessibilityIdentifier("mgrSearchField")
-            (f as? FocusReportingSearchField)?.onFocus = { v in context.coordinator.focused.wrappedValue = v }
+            f.setAccessibilityLabel(placeholder)
+            f.onFocus = { v in context.coordinator.focused.wrappedValue = v }
             return f
         }
-        func updateNSView(_ f: NSSearchField, context: Context) {
+        func updateNSView(_ f: NSTextField, context: Context) {
             context.coordinator.text = $text
             context.coordinator.focused = $focused
             if f.placeholderString != placeholder { f.placeholderString = placeholder }
             if f.stringValue != text { f.stringValue = text }
         }
-        final class Coordinator: NSObject, NSSearchFieldDelegate {
+        final class Coordinator: NSObject, NSTextFieldDelegate {
             var text: Binding<String>
             var focused: Binding<Bool>
             init(text: Binding<String>, focused: Binding<Bool>) { self.text = text; self.focused = focused }
             func controlTextDidChange(_ obj: Notification) {
-                guard let f = obj.object as? NSSearchField else { return }
+                guard let f = obj.object as? NSTextField else { return }
                 text.wrappedValue = f.stringValue
             }
             func controlTextDidBeginEditing(_ obj: Notification) { focused.wrappedValue = true }
@@ -3197,12 +3269,29 @@ struct ContentView: View {
 
     private var searchBarR1: some View {
         return HStack(spacing: 6) {
-            // v2.66.1：挪进原生工具栏后 NSSearchField 自带放大镜会显示，去掉这枚自绘，避免两个图标
-            // 2026-12-12：原生 NSSearchField 自带放大镜与清除钮，自绘的两个全部去掉（此前出现双图标）
-            // v2.63.7：原生图标在无边框态与文字重叠，改回自绘一枚并关掉原生（见 NativeSearchBar）
+            // v2.73.1：放大镜改由这里排版（原生那枚已随 NSSearchField 一起去掉），
+            // 文字因此永远从图标之后开始，不再出现「首字符压在放大镜上」。
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(.secondary)
+                .frame(width: 14, height: 20)
+                .accessibilityHidden(true)
             NativeSearchBar(text: $vm.filter, placeholder: L("搜索", "Search"), focused: $searchFocused)
                 .frame(maxWidth: .infinity)
                 .frame(height: 20)
+            if !vm.filter.isEmpty {
+                Button {
+                    vm.filter = ""
+                    searchFocused = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help(UiL("清除搜索", "Clear search"))
+                .accessibilityLabel(UiL("清除搜索", "Clear search"))
+            }
         }
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)      // v2.54 R1：宽度随窗口伸缩，右缘由父层 trailing 钉住
@@ -3636,8 +3725,9 @@ struct ContentView: View {
             Text(L("使用 Apple Watch 或输入 Mac 密码解锁", "Unlock with Apple Watch or your Mac password"))
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button(L("解锁", "Unlock")) { vm.authenticate() }
-                .keyboardShortcut(.defaultAction)
+            Button(L("解锁", "Unlock")) { vm.requestUnlock() }
+                // v2.74.0：不再挂 .defaultAction——实测冷启动 7s 后有一次「默认按钮」被激活，
+                // 直接把锁定页解锁了（启动即锁形同虚设）。解锁改为只认显式点击。
             // 2026-12-12 用户裁定：只留提示＋按钮，不写「自动唤起」
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4062,7 +4152,10 @@ final class MenuBarController: NSObject {
         }
         item = it
         // 自检落点：证明状态栏项确实建成（无屏幕权限时也能核对）
-        let stamp = "ok pid=\(getpid()) item=\(item != nil) at=\(Int(Date().timeIntervalSince1970))"
+        // v2.73.0：戳里带上激活策略，复核 Dock-less 是否真的生效（accessory＝无 Dock 瓦片）
+        let pol = NSApp.activationPolicy()
+        let polName = pol == .accessory ? "accessory" : (pol == .regular ? "regular" : "prohibited")
+        let stamp = "ok pid=\(getpid()) item=\(item != nil) policy=\(polName) at=\(Int(Date().timeIntervalSince1970))"
         let path = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox/secretmgr.menubar.txt")
         try? FileManager.default.createDirectory(
             atPath: (path as NSString).deletingLastPathComponent,
@@ -4222,7 +4315,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// v2.3：用户主动要过窗口（Dock/菜单）后，启动期的隐藏拍不再执行
     var userAskedWindow = false
 
+    /// v2.73.0（用户令 2026-12-14「我的 secretcli 不要出现在底部 dock」）：agent 化。
+    /// Dock 里不再有瓦片，窗口仍可成为 key window 正常接收键盘与点击，菜单栏 🌍 照旧常驻。
+    /// 双保险：Info.plist 的 LSUIElement（挡住启动瞬间的 Dock 瓦片）＋ 这里显式 setActivationPolicy，
+    /// 后者兜住「不经 .app 直接跑二进制」的自检/开发场景（那时 Info.plist 不参与）。
+    /// 代价是 macOS 的平台约束、非本改动可绕：agent 应用不占菜单栏、不进 Cmd+Tab。
+    /// 窗口入口＝菜单栏 🌍 →「打开密钥管家窗口」，或 `open -a 密钥管家`（重开走 applicationShouldHandleReopen）。
+    static func enforceDocklessPolicy() {
+        guard NSApp.activationPolicy() != .accessory else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        AppDelegate.enforceDocklessPolicy()          // 尽早设，避免首帧前出现 Dock 瓦片
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.enforceDocklessPolicy()          // SwiftUI 建窗后再确保一次（bundle 内外都成立）
         MenuBarController.shared.install()          // v2.1：恢复 🌍 状态栏项（右键快捷添加）
         // v2.24：恢复「启动即出主窗」——v2.1 的菜单栏优先模式会让用户点开 App 却看不到界面；
         // 菜单栏 🌍 照旧挂。确实只想挂菜单栏时用 MGR_MENUBAR_ONLY=1。
@@ -4275,14 +4384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 关窗不退出：菜单栏常驻（v2.1）
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// 点 Dock 图标＝打开主窗（窗口可能在启动时就被收起）
+    /// v2.73.0：不再有 Dock 图标；`open -a 密钥管家`／Finder 双击已运行实例走这里打开主窗（窗口可能在启动时就被收起）
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         MenuBarController.shared.openMainWindow()
         return true
     }
 
     /// v2.1（用户令「修改去 GUI」）：启动只驻菜单栏，主窗不自动弹。
-    /// 取窗口：点菜单栏「打开密钥管家窗口」、点 Dock 图标，或启动前 `MGR_SHOW_WINDOW=1`（截图／验收用）。
+    /// 取窗口：点菜单栏「打开密钥管家窗口」、「打开已运行实例」（open -a），或启动前 `MGR_SHOW_WINDOW=1`（截图／验收用）。
     private func hideMainWindowIfNeeded() {
         guard ProcessInfo.processInfo.environment["MGR_MENUBAR_ONLY"] == "1",
               WindowConfigurator.captureMode == false,
