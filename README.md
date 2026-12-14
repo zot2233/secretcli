@@ -8,7 +8,7 @@ macOS 上的个人密钥管理工具：把 API key、令牌等敏感值存进登
 - **env-inject** — 登录时把全部密钥注入 launchd 环境；逐条容错，从不把「跳过」当成功。
 - **vault-sync** — 把 KDBX 主库单向镜像到本地只读副本，带 sha256 校验与 dataless 轮询。
 
-App 版本：2.75.0（build 159）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
+App 版本：2.75.1（build 160）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
 
 ## 仓库范围
 
@@ -54,6 +54,14 @@ sh build_secretmgr.sh
 脚本会编译 `SecretManager.swift`、生成图标（缺 `AppIcon.icns` 时用 `gen_icon.swift` 现生成）、跑 `--selftest`、ad-hoc 签名，然后**安装到 `/Applications/密钥管家.app` 并启动**。旧实例会先被优雅退出；备份落在 `$SECRETMGR_BACKUP_DIR`（默认 `~/.config/aisandbox/binary-backups`，只留最近 10 份）。不想自动拉起时用 `NO_RELAUNCH=1`。
 
 图标资源未随仓库分发：`gen_icon.swift` 可重新生成 `AppIcon.iconset` 与 `.icns`。
+
+### 解锁瞬间与开屏（v2.75.x）
+
+- 锁定启动**不等数据、不等 52pt 安全区**：`LockBoot.lockedAtLaunch` 让首帧直接给锁定页（旧行为是全透明等到 2s 兜底）。
+- 锁定页整窗覆盖：工具栏整条收起、标题/计数/账户胶囊一并隐藏，遮罩向上顶满工具栏带。
+- 解锁零位移：锁定态内容层补 52pt 顶距（补回工具栏收起带走的高度），解锁那帧工具栏与顶距同时归位。
+- 解锁后的载入幕：`veilOn = locked || busy || rows.isEmpty`，幕未落时工具栏条目也一起隐身，避免「条目先出、内容后到」。
+- 验收通道（默认关闭）：`MGR_UNLOCK_DELAY=<秒>` 启动 N 秒后程序化解锁（跳过系统认证），仅用于连拍核对解锁瞬间。
 
 ### 启动即锁与锁定态（v2.74.0）
 
