@@ -8,7 +8,7 @@ macOS 上的个人密钥管理工具：把 API key、令牌等敏感值存进登
 - **env-inject** — 登录时把全部密钥注入 launchd 环境；逐条容错，从不把「跳过」当成功。
 - **vault-sync** — 把 KDBX 主库单向镜像到本地只读副本，带 sha256 校验与 dataless 轮询。
 
-App 版本：2.74.0（build 158）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
+App 版本：2.75.0（build 159）；后端 `secretctl --version` 是独立版本轴（当前 1.3.3）。
 
 ## 仓库范围
 

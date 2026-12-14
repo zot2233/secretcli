@@ -158,6 +158,13 @@ enum Boot {
     }
 }
 
+/// v2.75.0（用户令 2026-12-14「开屏还是会卡一下，先加载出来画面遮住就行」）：
+/// 锁定启动时不走「等首屏数据 ＋ 等 52pt 安全区」那条门——锁定页不依赖数据，
+/// 而工具栏已经收起，安全区永远是 0，旧门会把窗口压在全透明里直到 2s 强制显示。
+enum LockBoot {
+    static var lockedAtLaunch = false
+}
+
 enum LoadGate {
     static var firstLoadDone = false
 }
@@ -376,13 +383,20 @@ final class AdaptiveGlassView: NSVisualEffectView {
 /// 会落成「1pt 跨 3px、两侧半透明」的次像素混合；这里坐标全部 round 到 device pixel，
 /// 保证每条线恰好占满整数个物理像素、颜色与 dividerStrong 完全一致（不叠任何系统线）。
 struct ColumnHairlines: NSViewRepresentable {
-    var xs: [CGFloat] = []          // 每条线的左边缘（pt）
+    var xs: [CGFloat] = []          // 每条线的中心（pt）
     var color: NSColor = .clear
+    // v2.75.0（用户令 2026-12-14「竖线要用跟横线一样的颜色粗细配置」）：
+    // 横线是 UIAlign.separator + 0.5pt；竖线此前是 dividerStrong + 1pt，颜色深浅与粗细都对不上。
+    // 现在同一套口径，另加 1pt 底衬（页面底色）盖掉 NSSplitView 自带那条，避免两条并排成双线。
+    var width: CGFloat = 0.5
+    var maskColor: NSColor? = nil
 
     func makeNSView(context: Context) -> HairlineView { HairlineView() }
     func updateNSView(_ nsView: HairlineView, context: Context) {
         nsView.xs = xs
         nsView.color = color
+        nsView.width = width
+        nsView.maskColor = maskColor
         nsView.needsDisplay = true
     }
 }
@@ -390,6 +404,8 @@ struct ColumnHairlines: NSViewRepresentable {
 final class HairlineView: NSView {
     var xs: [CGFloat] = []
     var color: NSColor = .clear
+    var width: CGFloat = 0.5
+    var maskColor: NSColor? = nil
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // 只画不挡点击
     override func draw(_ dirtyRect: NSRect) {
@@ -399,12 +415,18 @@ final class HairlineView: NSView {
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         ctx.setAllowsAntialiasing(false)
-        c.setFill()
         for x in xs {
-            let p0 = (x * scale).rounded()
-            let p1 = ((x + 1) * scale).rounded()
-            let r = NSRect(x: p0 / scale, y: 0, width: max(1 / scale, (p1 - p0) / scale), height: bounds.height)
-            ctx.fill(r)
+            // 先铺 1pt 底衬盖掉系统分栏线，再画与横线同色同粗的细线（居中对齐到 x）
+            if let m = maskColor?.usingColorSpace(.sRGB) ?? maskColor {
+                let m0 = ((x - 0.5) * scale).rounded()
+                let m1 = ((x + 0.5) * scale).rounded()
+                m.setFill()
+                ctx.fill(NSRect(x: m0 / scale, y: 0, width: max(1 / scale, (m1 - m0) / scale), height: bounds.height))
+            }
+            let p0 = ((x - width / 2) * scale).rounded()
+            let p1 = ((x + width / 2) * scale).rounded()
+            c.setFill()
+            ctx.fill(NSRect(x: p0 / scale, y: 0, width: max(1 / scale, (p1 - p0) / scale), height: bounds.height))
         }
         ctx.restoreGState()
     }
@@ -1373,6 +1395,7 @@ final class VM: ObservableObject {
         // MGR_UNLOCKED=1 仅用于本机 GUI 验收——不弹生物识别也能看到「解锁后」的分类/列表/搜索态。
         // 它只跳过 locked 标志，不动 valueAuthOK：明文查看仍要认证一次。
         if ProcessInfo.processInfo.environment["MGR_UNLOCKED"] == "1" { locked = false }
+        LockBoot.lockedAtLaunch = locked   // v2.75.0：锁定启动 → 首帧直接给锁定页
         // v2.74.0 诊断（留存，便于无 GUI 复核锁定口径）：启动时把 locked 与相关开关落一行
         do {
             let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox")
@@ -2990,8 +3013,11 @@ struct ContentView: View {
         .overlay(alignment: .topLeading) {
             // 实测系统分栏线在 x=221（侧栏）与 x=526（列表右缘）；自绘线必须压在同一点，
             // 否则会与系统线并排成双线（2026-12-13 像素采样：220/221、526/527 各差 1pt）。
-            ColumnHairlines(xs: [UIAlign.sidebarWidth, UIAlign.sidebarWidth + UIAlign.listWidth],
-                            color: UIAlign.dividerStrong)
+            // v2.75.0：与横线同口径（UIAlign.separator + 0.5pt），底衬用页面底色盖系统线
+            ColumnHairlines(xs: [UIAlign.sidebarWidth + 0.5, UIAlign.sidebarWidth + UIAlign.listWidth + 0.5],
+                            color: UIAlign.Theme.separator,   // 与横线同源（横线用 UIAlign.separator = Color(Theme.separator)）
+                            width: 0.5,
+                            maskColor: UIAlign.bgMainNS)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
@@ -3352,6 +3378,17 @@ struct ContentView: View {
         guard let win = NSApp.windows.first(where: { $0.canBecomeKey }) else { return }
         // v2.70.2：内容顶（窗口内容坐标，0＝无 inset／52＝inset 已生效），只做门，不再做闭环补偿
         let contentTop = proxy.frame(in: .global).minY
+        // v2.75.0：锁定态首帧就亮——锁定页与安全区无关，不许它等门（旧行为＝全透明 2 秒）
+        if vm.locked {
+            TopGateState.settled = true
+            if !topGateSettled { topGateSettled = true }
+            if win.alphaValue < 1 {
+                win.alphaValue = 1
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
         // 2026-12-13（FE-P1-01／P2-02）：门一旦落定（或兜底强制显示）就永久放行。
         // 旧实现每次几何回调都重判 top<40 并把窗口藏回去——侧栏一滚动就会让整窗消失；
         // 另一路 fadeInWhenReady 还会直接写 alpha 绕过本门。现在 alpha 只由本函数与兜底写。
@@ -4287,7 +4324,8 @@ final class MenuBarController: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         guard let w = NSApplication.shared.windows.first(where: { $0.canBecomeKey }) else { return }
         // v2.8：首屏数据未到位时先不亮窗（最多 3 秒），避免「空窗→内容突然出现」的位移观感
-        if !LoadGate.firstLoadDone && ProcessInfo.processInfo.environment["MGR_SHOW_WINDOW"] != "1" {
+        if !LoadGate.firstLoadDone && !LockBoot.lockedAtLaunch
+            && ProcessInfo.processInfo.environment["MGR_SHOW_WINDOW"] != "1" {
             MenuBarController.fadeInWhenReady(w)
             return
         }
