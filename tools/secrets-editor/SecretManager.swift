@@ -1857,6 +1857,19 @@ final class VM: ObservableObject {
 
     /// 系统统一身份验证：Mac 密码／触控 ID／Apple Watch，按本机配置由系统提供。
     /// M9：authing 守卫——验证面板还开着时再点「解锁」无效，防叠弹/重入
+    /// v2.74.0：解锁只认真实鼠标手势。实测冷启动约 10 秒后会有一次非用户来源的按钮激活
+    /// （SwiftUI 默认按钮／外部 AXPress），不设这道闸时「启动即锁」会被自动解开。
+    func requestUnlock() {
+        let ev = NSApp.currentEvent
+        let mouseDown = (NSEvent.pressedMouseButtons & 0x1) != 0
+        let clickLike = ev?.type == .leftMouseUp || ev?.type == .leftMouseDown || ev?.type == .leftMouseDragged
+        guard mouseDown || clickLike else {
+            Boot.log("requestUnlock ignored: no mouse gesture (eventType=\(ev.map { String(describing: $0.type) } ?? "nil"))")
+            return
+        }
+        authenticate()
+    }
+
     func authenticate() {
         Boot.log("authenticate() entered")
         guard !authing else { return }
@@ -3712,7 +3725,7 @@ struct ContentView: View {
             Text(L("使用 Apple Watch 或输入 Mac 密码解锁", "Unlock with Apple Watch or your Mac password"))
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button(L("解锁", "Unlock")) { vm.authenticate() }
+            Button(L("解锁", "Unlock")) { vm.requestUnlock() }
                 // v2.74.0：不再挂 .defaultAction——实测冷启动 7s 后有一次「默认按钮」被激活，
                 // 直接把锁定页解锁了（启动即锁形同虚设）。解锁改为只认显式点击。
             // 2026-12-12 用户裁定：只留提示＋按钮，不写「自动唤起」
