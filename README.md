@@ -23,7 +23,7 @@ tools/vault-sync/       KDBX 单向下行同步 + launchd 模板
 ## 前置
 
 - macOS 27 或更新（GUI 使用相应 SDK 的 SwiftUI API），Xcode 命令行工具
-- `age`（可选，仅加密导出需要）：`brew install age`
+- `age`（**加密导出与 GUI 删除／改值的强依赖**：删除前必须先备份，缺 age 会被备份步骤拦下）：`brew install age`
 - Python 3（可选，仅记忆总册注入器需要）
 
 ## 构建
@@ -46,6 +46,11 @@ sh build_secretctl.sh                     # 默认输出 ./secretctl
 swiftc -O -o secretctl secretctl.swift
 ```
 
+**安全退化警告（unsigned 构建）**：未签名的二进制没有稳定的 designated requirement，
+`SecTrustedApplicationCreateFromPath` 建立的 ACL 就只剩「安装路径」这一层匹配——同用户任意进程
+把任意二进制放到该路径，即可免认证读取全部条目。仅建议用于排障，常规使用请走上面的固定自签身份。
+（该退化是静态推断；macOS 上 designated requirement 的实际语义仍为 **UNVERIFIED**。）
+
 ### 2. 安装命令行入口
 
 ```sh
@@ -54,7 +59,12 @@ install -m 755 secret_store.sh    "$HOME/.local/bin/secretcli"
 install -m 755 export_secrets.sh  "$HOME/.local/bin/export_secrets.sh"
 ```
 
-`secretcli` 依赖同目录下的 `secretctl` 与 `export_secrets.sh`（`export` 子命令转调后者），三者必须装在同一处，否则 `secretcli export` 会以 127 失败。
+`secretcli` 依赖同目录下的 `secretctl` 与 `export_secrets.sh`（`export` 子命令转调后者），建议三者装在同一处。
+`export_secrets.sh` 解析后端的顺序是「**同目录 `secretcli`（wrapper）→ 同目录裸 `secretctl` → `$HOME/.local/bin/secretcli` 回落**」，
+且每次调用都显式带 `--service`（默认 `aisandbox-secrets.v2`，可用 `AISANDBOX_KCH_SERVICE` 覆盖）：
+装在 `~/.config/aisandbox` 这类单脚本位置时走回落；裸 `secretctl` 的默认服务是 legacy `aisandbox-secrets`，
+因此不允许裸调。`memory_inject.py` 是另一套两步解析（同目录 `secretctl` → `~/.local/bin/secretctl`），两者不共用。
+`secretcli --service S export` 导出 S 库；`delete` 前的备份与被删库同源（同一 `--service`/`--keychain`）。
 
 ### 3. GUI（可选）
 
@@ -107,7 +117,8 @@ secretcli list                 # 列出键名
 secretcli get KEY              # 取值（stdout）
 secretcli set KEY              # 从 stdin 写入；成功后回读校验并注入当前环境
 secretcli set KEY --stdin-file P
-secretcli delete KEY           # 删除并清理本工具注入的环境变量
+secretcli delete KEY           # 先 age 加密备份，成功才删；再清本工具注入的环境变量
+secretcli delete KEY --no-backup   # 显式跳过删除前备份（删除不可恢复，慎用）
 secretcli status KEY           # set / absent / error(rc)
 secretcli has KEY              # 只回退出码
 secretcli lens                 # 键名 + 值长度（值不上屏）
@@ -115,6 +126,12 @@ secretcli export               # age 公钥加密备份到导出目录
 ```
 
 全局选项 `--service S` / `--keychain P` / `--quiet` 必须写在子命令之前。
+
+没有 `age` 时 `secretcli delete` 会在备份步骤停下（rc=8，条目未删）。检测一行：
+
+```sh
+command -v age || echo "缺少 age：加密导出与 GUI 删除/改值会因备份失败而中止"
+```
 
 交互式录入用 `add_secret.sh`：隐藏输入、两次确认、值不进 argv、不落盘、不写 shell 历史。它按 `~/.local/bin/secretcli` 寻址后端，放任意位置运行即可（脚本头注释以 `~/.config/aisandbox/` 为例）。
 
@@ -160,25 +177,39 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.vault-sync.plist.templat
 | `SECRETMGR_SECRETCTL` | GUI 注入器使用的后端路径 | 同级 `secretctl`，否则 `~/.local/bin/secretcli` |
 | `SECRETMGR_MEMORY_INJECT` | 注入器脚本路径 | App 资源目录 → 可执行文件同级 |
 | `SECRETMGR_BACKUP_DIR` | 构建时二进制备份目录 | `~/.config/aisandbox/binary-backups` |
+| `AISANDBOX_AGE_FINGERPRINT` | 导出收件人指纹文件 | `~/.config/aisandbox/age.pub.fingerprint` |
+| `AISANDBOX_AGE_ROTATE` | 显式轮换收件人指纹（`=1` 时重写并打印新旧指纹） | 未设（不一致即中止导出） |
+| `AISANDBOX_TRUSTED_APP_PATH` | 覆盖 ACL 信任锚路径（**仅排障用**，常规环境不要设置） | 未设（按 argv0 推导） |
 
 GUI 另接受一组 `MGR_*` 调试开关（抓图、强制窗口尺寸、只挂菜单栏等），默认关闭，不影响常规使用。
 
 ## 安全模型
 
-- 值不进 argv：`set` 走 stdin 或 600 临时件；`get` 走 stdout。
+- 值不进 argv：`set` 走 stdin 或 600 临时件；`get` 走 stdout。例外＝环境注入：`launchctl setenv`
+  只能经 argv 传值（Apple 接口限制），见文末「残留窗口」。
 - 不打印明文：`lens` 只报长度，日志只记键名与长度。
 - 写入后回读校验；回读失败如实返回非 0，不谎报成功。
 - 钥匙串条目创建时显式写入 ACL（信任本程序安装路径），配合固定自签身份，重编后不再逐条弹
   login 钥匙串密码；明文查看的认证门在 GUI 侧（`withValueAuth`，Touch ID／Apple Watch／登录密码）。
 - `*_MASTER` 主密码类只入库、不注入环境。
 - 注入失败不清空已有环境（全灭保护）；本轮读不到的键保留旧值。
-- 删除前先做 age 加密备份，备份成功才删。
+- 删除前先做 age 加密备份，备份成功才删：GUI 与 `secretcli delete` 都遵守，`--no-backup` 是唯一的显式豁免。
+- 已注入键的可见范围＝**本用户全部进程**：注入完成后值常驻 launchd 用户环境，同用户任意进程
+  都能 `launchctl getenv` 读到，不限于注入瞬间。这是 Apple 接口的固有面（本轮决策：接受现状、不改架构），
+  因此 `*_MASTER` 类只入库、不注入。
+- 导出收件人固定：首次导出把 `age.pub` 的指纹写入 `~/.config/aisandbox/age.pub.fingerprint`（600），
+  之后公钥一变即中止（rc=9）且不产生新归档；人工轮换用 `AISANDBOX_AGE_ROTATE=1`。
+- `pairs` 的门禁（`AISANDBOX_ALLOW_PAIRS=1`）只是防误用，不是防攻击；真正的门是钥匙串 ACL 与签名身份。
+- 导出目录若指向 iCloud，`chmod 600` 可能被同步层忽略，那种位置只剩 `umask 077` 这一层。
+- `~/.config/aisandbox/` 是 launchd 模板执行脚本的目录：该目录权限即执行权限，保持 0700。
 - 临时件 600，`trap` 清理；导出目录与镜像 `umask 077`。
 
 服务名说明：免弹修复默认落到 `aisandbox-secrets.v2`，与旧条目（`aisandbox-secrets`）互不覆盖；
 旧库用 `secretcli --service aisandbox-secrets ...` 仍可读写。
 
-残留窗口（已知）：`launchctl setenv` 只能经 argv 传值，同用户进程可读；这是 Apple 接口限制，见 `secret_store.sh` 头注释。
+残留窗口（已知）：`launchctl setenv` 只能经 argv 传值，且注入后值常驻用户环境（本用户全部进程可读）；
+这是 Apple 接口限制，见 `secret_store.sh` 头注释。收敛需专用注入器或改为按需注入，属架构级改动，
+本轮决策为接受现状＋在安全模型里如实声明。macOS 上「任意同用户进程可读」的实测仍为 UNVERIFIED。
 
 ## 许可
 
