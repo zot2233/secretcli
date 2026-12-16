@@ -63,7 +63,7 @@ install -m 755 export_secrets.sh  "$HOME/.local/bin/export_secrets.sh"
 `export_secrets.sh` 解析后端的顺序是「**同目录 `secretcli`（wrapper）→ 同目录裸 `secretctl` → `$HOME/.local/bin/secretcli` 回落**」，
 且每次调用都显式带 `--service`（默认 `aisandbox-secrets.v2`，可用 `AISANDBOX_KCH_SERVICE` 覆盖）：
 装在 `~/.config/aisandbox` 这类单脚本位置时走回落；裸 `secretctl` 的默认服务是 legacy `aisandbox-secrets`，
-因此不允许裸调。`memory_inject.py` 是另一套两步解析（同目录 `secretctl` → `~/.local/bin/secretctl`），两者不共用。
+因此不允许裸调。`memory_inject.py` 是另一套两步解析（同目录 `secretctl` → `~/.local/bin/secretcli` 回落，可用 `SECRETMGR_SECRETCTL` 覆盖），两者不共用。
 `secretcli --service S export` 导出 S 库；`delete` 前的备份与被删库同源（同一 `--service`/`--keychain`）。
 
 ### 3. GUI（可选）
