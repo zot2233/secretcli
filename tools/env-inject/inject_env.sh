@@ -11,6 +11,7 @@
 # 退出码：0 全部注入；11 部分跳过或部分失败（stderr 有明细）；其他＝pairs 硬故障原样透出。
 # 纪律：不打印任何密钥值；不动钥匙串 ACL；不代点「始终允许」。
 set -u
+umask 077
 STORE="$HOME/.local/bin/secretcli"
 STATE="$HOME/.config/aisandbox/.injected_keys"
 TAB=$(printf '\t')

@@ -3,8 +3,14 @@
 口径：注入目标＝独立钥匙串服务 aisandbox-memory；已注入＝该条目 ID 在该服务里存在；
 只经 secretctl（应用唯一的钥匙串入口），不直连 Security API、不写环境变量、不动 aisandbox-secrets。
 用法：memory_inject.py status|apply|purge
+
+2026-12-16（R-4 / R-6）：
+  - existing() 返回 (集合, rc, 诊断)，列举故障不再折成「空集」——status/purge 故障非 0；
+  - apply 按「正文 sha256」比对：已存在但正文变化即覆盖并计 UPDATED（旧版永不更新）；
+  - purge 只报实际删除数 PURGED=<n>，失败列键名（不含值）并 rc=1；
+  - ERRTAG id 归一化：`.`/`-`→`_`，超 64 字节改为「前缀＋短哈希」，不再必然注入失败。
 """
-import base64, os, re, subprocess, sys, tempfile
+import base64, hashlib, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _LOCAL = os.path.join(HERE, "secretctl")
@@ -13,6 +19,23 @@ BIN = os.environ.get("SECRETMGR_SECRETCTL") or (
 SVC = "aisandbox-memory"
 BOOK = os.environ.get("SECRETMGR_MEMORY_BOOK") or os.path.expanduser("~/.config/aisandbox/memory-book.md")
 MARK = re.compile(r"^<!--\s*ERRTAG\s+id=([A-Za-z0-9_.\-]+)")
+KEYMAX = 64
+
+
+def norm_key(raw):
+    """ERRTAG id → 钥匙串键名。`.`/`-` 归一为 `_`；超 64 字节改「前缀(55) + _ + id 的 sha256 前 8」。"""
+    k = raw.replace("-", "_").replace(".", "_")
+    if len(k.encode("utf-8")) > KEYMAX:
+        h = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        k = k[:KEYMAX - 9] + "_" + h
+    return k
+
+
+def valid_key(k):
+    """与 secretctl.swift 的 isValidKey 同口径：仅 [A-Za-z0-9_]，1-64 字节。"""
+    if not 0 < len(k.encode("utf-8")) <= KEYMAX:
+        return False
+    return all(c.isascii() and (c.isalnum() or c == "_") for c in k)
 
 
 def entries():
@@ -26,7 +49,12 @@ def entries():
             if m:
                 if cur:
                     out.append((cur, "".join(buf)))
-                cur, buf = m.group(1).replace("-", "_"), [line]
+                raw = m.group(1)
+                k = norm_key(raw)
+                # 只报键名，不含正文（R-6）
+                if k != raw:
+                    print(f"归一化条目 ID：{raw} → {k}", file=sys.stderr)
+                cur, buf = k, [line]
             elif cur is not None:
                 buf.append(line)
     if cur:
@@ -38,49 +66,140 @@ def entries():
     return d
 
 
-def existing():
+def _run(args, timeout=120):
+    """只经 secretctl 访问钥匙串；异常折成 rc=6 + 可读诊断，不向调用方抛栈。"""
     try:
-        r = subprocess.run([BIN, "--service", SVC, "list"], capture_output=True, text=True, timeout=120)
-        return set(x for x in r.stdout.splitlines() if x.strip())
-    except Exception:
-        return set()
+        r = subprocess.run([BIN, "--service", SVC] + args, capture_output=True, text=True, timeout=timeout)
+        return r
+    except Exception as ex:  # noqa: BLE001 — 统一折成「无法确认」
+        return subprocess.CompletedProcess(args, 6, "", f"调用失败：{ex}")
+
+
+def existing():
+    """返回 (已注入键集合, rc, 诊断)。rc≠0 表示无法确认状态，调用方不得当作「空集」。"""
+    r = _run(["list"])
+    if r.returncode != 0:
+        return set(), r.returncode, (r.stderr.strip() or f"rc={r.returncode}")
+    return set(x.strip() for x in r.stdout.splitlines() if x.strip()), 0, ""
+
+
+def get_value(k):
+    """取回已存值（去掉后端追加的 1 个协议尾 LF）；返回 (文本, rc, 诊断)。"""
+    r = _run(["get", k])
+    if r.returncode != 0:
+        return None, r.returncode, (r.stderr.strip() or f"rc={r.returncode}")
+    v = r.stdout
+    if v.endswith("\n"):
+        v = v[:-1]
+    return v, 0, ""
+
+
+def delete_key(k):
+    r = _run(["delete", k], timeout=60)
+    return r.returncode
+
+
+def content_digest(b64text):
+    """正文摘要：base64 解码后取 sha256；解不开则按原始文本取（旧格式也不会被当成一致）。"""
+    try:
+        raw = base64.b64decode(b64text, validate=True)
+    except Exception:  # noqa: BLE001
+        raw = b64text.encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def set_value(k, text, td):
+    p = os.path.join(td, k + ".txt")
+    # secretctl set 拒收含换行的值（rc=3）→ 逐条 base64 成单行存放，
+    # 还原：secretctl --service aisandbox-memory get <ID> | base64 -d
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(base64.b64encode(text.encode("utf-8")).decode("ascii"))
+    try:
+        return _run(["set", k, "--stdin-file", p]).returncode
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
 
 
 def main():
     cmd = (sys.argv[1] if len(sys.argv) > 1 else "status").lstrip("-")
     e = entries()
     if cmd == "status":
-        have = existing()
+        have, rc, err = existing()
+        if rc != 0:
+            print(f"无法确认已注入状态（list rc={rc}）：{err}", file=sys.stderr)
+            return 6
         print(f"TOTAL={len(e)} INJECTED={len(set(e) & have)}")
         return 0
     if cmd == "purge":
-        for k in sorted(existing()):
-            subprocess.run([BIN, "--service", SVC, "delete", k], capture_output=True, timeout=60)
-        print(f"PURGED=1 INJECTED={len(existing())}")
+        have, rc, err = existing()
+        if rc != 0:
+            print(f"无法确认已注入状态（list rc={rc}），未删除任何条目：{err}", file=sys.stderr)
+            return 6
+        purged = 0
+        failed = []
+        for k in sorted(have):
+            drc = delete_key(k)
+            if drc == 0:
+                purged += 1
+            elif drc == 7:
+                pass   # 本就不存在：不计入删除数，也不算失败
+            else:
+                failed.append((k, drc))
+        have2, rc2, err2 = existing()
+        if rc2 != 0:
+            print(f"删除后复核失败（list rc={rc2}）：{err2}", file=sys.stderr)
+            return 6
+        print(f"PURGED={purged} INJECTED={len(have2)}")
+        if failed:
+            names = " ".join(f"{k}(rc={r})" for k, r in failed)
+            print(f"删除失败的键（只有键名，不含值）：{names}", file=sys.stderr)
+            return 1
         return 0
     if cmd == "apply":
-        have = existing()
-        add = skip = fail = 0
+        have, rc, err = existing()
+        if rc != 0:
+            print(f"无法确认已注入状态（list rc={rc}），未做任何写入：{err}", file=sys.stderr)
+            return 6
+        add = upd = skip = fail = 0
         with tempfile.TemporaryDirectory(prefix="mgr-mem.") as td:
             os.chmod(td, 0o700)
             for k, v in sorted(e.items()):
-                if k in have:
-                    skip += 1
+                if not valid_key(k):
+                    fail += 1
+                    print(f"注入失败：{k}（键名无法归一化，只报键名）", file=sys.stderr)
                     continue
-                p = os.path.join(td, k + ".txt")
-                # secretctl set 拒收含换行的值（rc=3）→ 逐条 base64 成单行存放，
-                # 还原：secretctl --service aisandbox-memory get <ID> | base64 -d
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(base64.b64encode(v.encode("utf-8")).decode("ascii"))
-                r = subprocess.run([BIN, "--service", SVC, "set", k, "--stdin-file", p],
-                                   capture_output=True, timeout=120)
-                os.unlink(p)
-                if r.returncode == 0:
+                want = content_digest(base64.b64encode(v.encode("utf-8")).decode("ascii"))
+                if k in have:
+                    cur, grc, _ = get_value(k)
+                    if grc != 0:
+                        fail += 1
+                        print(f"注入失败：{k} rc={grc}（回读失败，无法比对正文）", file=sys.stderr)
+                        continue
+                    if content_digest(cur) == want:
+                        skip += 1
+                        continue
+                    wrc = set_value(k, v, td)
+                    if wrc == 0:
+                        upd += 1
+                    else:
+                        fail += 1
+                        print(f"更新失败：{k} rc={wrc}", file=sys.stderr)
+                    continue
+                wrc = set_value(k, v, td)
+                if wrc == 0:
                     add += 1
                 else:
                     fail += 1
-                    print(f"注入失败：{k} rc={r.returncode}", file=sys.stderr)
-        print(f"TOTAL={len(e)} INJECTED={len(set(e) & existing())} ADDED={add} SKIPPED={skip} FAILED={fail}")
+                    print(f"注入失败：{k} rc={wrc}", file=sys.stderr)
+        have2, rc2, err2 = existing()
+        injected = len(set(e) & have2) if rc2 == 0 else -1
+        print(f"TOTAL={len(e)} INJECTED={injected} ADDED={add} UPDATED={upd} SKIPPED={skip} FAILED={fail}")
+        if rc2 != 0:
+            print(f"注入后复核失败（list rc={rc2}）：{err2}", file=sys.stderr)
+            return 6
         return 0 if fail == 0 else 1
     print("用法：memory_inject.py status|apply|purge", file=sys.stderr)
     return 2

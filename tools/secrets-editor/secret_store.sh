@@ -9,21 +9,26 @@
 #   - 写入/删除带文件锁与 6 次重试，并发安全。
 #
 # 对外接口（白名单，未知子命令一律拒绝）：
-#   list | get KEY | set KEY [--stdin-file P] | delete KEY | exists KEY
+#   list | get KEY | set KEY [--stdin-file P] | delete KEY [--no-backup] | exists KEY
 #   | status KEY | has KEY | lens | export
 #   内部接口：pairs（一次输出全部明文，仅登录注入器可用；须 AISANDBOX_ALLOW_PAIRS=1）
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
 #
 # 退出码：
 #   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含换行 / 5 值为空
-#   6 钥匙串错误 / 7 删除失败或 lens 取值失败 / 8 已写入但回读失败
+#   6 钥匙串错误（含 set 后无法确认条目状态）/ 7 删除失败或 lens 取值失败
+#   8 已写入但回读失败／删除前备份失败（条目未删）
 #   9 写入后条目消失（跳过注入）/ 10 环境变量设置或清除失败 / 64 status|has 缺参
 #   11 pairs 部分条目被跳过（读取失败/空值/非 UTF-8；其余条目已输出，不视为成功）
+#
+# 删除纪律（2026-12-16 R-1）：`delete` 默认先调同目录 export_secrets.sh 做 age 加密备份，
+# 备份失败即 exit 8 且不删（与 README 的全局承诺一致）；批量删除可用 --no-backup 显式跳过。
 #
 # 注入纪律（2026-12-13 P0 修复）：*_MASTER 类键只入库、不注入环境（本机无消费者，
 # 主密码不得出现在同用户任意进程可读的 launchd 环境里）。
 # 后端可替换：换实现只改本文件，接口名不动。
 set -eu
+umask 077
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN="$HERE/secretctl"
 # 2026-12-13 免弹迁移：条目已迁到 .v2（创建时写入稳定信任 ACL，重编不再逐条弹框）
@@ -111,10 +116,18 @@ case "$CMD" in
     case "$KEY" in
       *_MASTER*) exit 0 ;;
     esac
-    # 4) 并发删除复查：条目已消失则跳过注入，避免把已删密钥写回环境
-    if ! runbin exists "$KEY" >/dev/null 2>&1; then
+    # 4) 并发删除复查（2026-12-16 R-2：显式取 rc，三态不再合并）
+    #    1＝确认不存在（真·并发删除）⇒ rc=9；6/其它＝无法确认状态 ⇒ rc=6，文案不得断言「并发删除」
+    set +e
+    runbin exists "$KEY" >/dev/null 2>&1
+    ERC=$?
+    set -e
+    if [ "$ERC" -eq 1 ]; then
       echo "写入后条目已消失（并发删除），跳过环境注入" >&2
       exit 9
+    elif [ "$ERC" -ne 0 ]; then
+      echo "无法确认条目状态（exists rc=${ERC}），未注入环境；请用 secretcli status 复核" >&2
+      exit 6
     fi
     # 5) 注入当前环境；失败如实报 rc=10（R3 残余窗口：值经 argv，见头注释）
     #    P3-2：rc 必须在命令后立即取，写在 if ! 里面恒为 0
@@ -129,9 +142,38 @@ case "$CMD" in
 
   delete|unset)
     KEY="${1:-}"
-    [ -n "$KEY" ] || { echo "usage: secretcli delete KEY" >&2; exit 2; }
+    [ -n "$KEY" ] || { echo "usage: secretcli delete KEY [--no-backup]" >&2; exit 2; }
+    shift
+    NOBK=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --no-backup) NOBK=1; shift ;;
+        *) echo "未知选项：$1（delete 只接受 --no-backup）" >&2; exit 2 ;;
+      esac
+    done
+    # 0) 删除前备份（2026-12-16 R-1 / D6）：与 README 的全局承诺一致，备份失败即不删。
+    #    备份放在删除之前而不是之后，因为删除本身不可恢复。
+    if [ "$NOBK" -eq 0 ]; then
+      [ -f "$HERE/export_secrets.sh" ] || {
+        echo "缺少 $HERE/export_secrets.sh，无法在删除前备份（确需跳过加 --no-backup）" >&2
+        exit 8
+      }
+      set +e
+      BOUT=$(/bin/sh "$HERE/export_secrets.sh" 2>&1)
+      BRC=$?
+      set -e
+      # 导出输出只含条数/路径/是否含 MASTER，不含值；转 stderr 以免污染 delete 的 stdout 契约
+      if [ -n "$BOUT" ]; then printf '%s\n' "$BOUT" >&2; fi
+      [ "$BRC" -eq 0 ] || {
+        echo "删除前备份失败（rc=${BRC}），已中止删除，条目未改动" >&2
+        exit 8
+      }
+    else
+      # 仅交互式使用时提示（GUI/脚本调用走管道，不往调用方 stderr 里塞噪声）
+      if [ -t 1 ]; then echo "已跳过删除前备份（--no-backup）：删除不可恢复" >&2; fi
+    fi
     set +e
-    runbin delete "$@"
+    runbin delete "$KEY"
     DRC=$?
     set -e
     if [ "$DRC" -eq 7 ]; then

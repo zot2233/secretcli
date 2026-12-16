@@ -981,6 +981,11 @@ func runProc(_ exe: String, _ args: [String], stdinFile: String? = nil, timeout:
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
         if let v = parentEnv[key] { env[key] = v }
     }
+    // F11：记忆注入器要读的这两个只读路径变量（README 已文档化）。
+    // 只放行路径，仍不下传 MGR_* 与 AISANDBOX_KCH_SERVICE 等旁路开关。
+    for key in ["SECRETMGR_SECRETCTL", "SECRETMGR_MEMORY_BOOK"] {
+        if let v = parentEnv[key] { env[key] = v }
+    }
     p.environment = env
     var stdinFH: FileHandle?
     if let f = stdinFile {
@@ -1225,7 +1230,7 @@ enum StoreOp {
         guard let readback = rawValueData(newName).data,
               readback.count == framed.count,
               sha256Hex(readback) == sha256Hex(framed) else {
-            let (rdc, _, rderr) = runStore(["delete", newName])   // 回读不一致：清掉半成品新键，旧键原样
+            let (rdc, _, rderr) = runStore(["delete", newName, "--no-backup"])   // 回读不一致：清掉半成品新键，旧键原样
             // P2-6：rc=7＝新键本就不存在，回滚目标同样达成
             if rdc == 0 || rdc == 7 {
                 return .failed("新名回读校验不一致（长度/摘要），已回滚（旧条目未动）")
@@ -1233,7 +1238,7 @@ enum StoreOp {
             return .coexist(old: old, new: newName,
                             detail: "回滚删除失败：\(clip(trimSpace(rderr).isEmpty ? "rc=\(rdc)" : trimSpace(rderr)))")
         }
-        let (rcd, _, errd) = runStore(["delete", old])
+        let (rcd, _, errd) = runStore(["delete", old, "--no-backup"])
         // P2-6：7＝旧键已不存在、10＝已删但环境未清——都不算「两份共存」
         if rcd != 0 && rcd != 7 && rcd != 10 {
             let d = trimSpace(errd)
@@ -1255,7 +1260,10 @@ enum StoreOp {
         var warned: [(String, String)] = []
         var failed: [(String, String)] = []
         for k in keys {
-            let (rc, _, err) = runStore(["delete", k])
+            // 2026-12-16（R-1 集成）：CLI delete 现在默认先做全库 age 备份；
+            // GUI 已在本批次删除前统一备份过一次（StoreOp.backup），这里显式跳过，
+            // 避免批量删除变成 N 次全库导出；备份失败时根本走不到这里。
+            let (rc, _, err) = runStore(["delete", k, "--no-backup"])
             let d = trimSpace(err)
             if rc == 0 || rc == 7 {
                 // rc=7＝条目本就不存在（视为删除成功）；rc=6 起是真失败，不再混进成功
@@ -1363,7 +1371,8 @@ final class VM: ObservableObject {
     /// H3d 改名共存残留：旧名→新名。列表红标、详情「重试删除旧键」都以它为准
     @Published var coexist: [String: String] = [:]
     private var authing = false                       // M9：系统验证进行中的重入守卫
-    // 看值验证门：沿用 v1.9 会话级有效（v20 红线「看值验证门不改」，BE-25 的 30 秒有效期未采用）
+    // 看值验证门：沿用 v1.9 会话级有效（v20 红线「看值验证门不改」，BE-25 的 30 秒有效期未采用）；
+    // 语义与例外见 `withValueAuth` 注释（会话级有效、锁定时随 sessionEpoch 作废）。
     private var sessionEpoch = 0                      // BE-32：锁定代次；在途回调按代次作废
     private var refreshGen = 0                        // BE-09：刷新代次；旧结果不得覆盖新结果
     private var notifyTokens: [NSObjectProtocol] = [] // BE-03：块式观察者必须持有 token，否则观察者会失效
@@ -1751,7 +1760,7 @@ final class VM: ObservableObject {
                 DispatchQueue.main.async { self.busy = false; self.showToast(m) }
                 return
             }
-            let (rc, _, err) = runStore(["delete", old])
+            let (rc, _, err) = runStore(["delete", old, "--no-backup"])
             DispatchQueue.main.async {
                 self.busy = false
                 if rc == 0 || rc == 7 || rc == 10 {
@@ -1904,9 +1913,10 @@ final class VM: ObservableObject {
         }
     }
 
-    /// 看／复制明文前的验证门：验证后 30 秒内有效（对齐 Passwords 每次验证的策略，BE-25）；锁定后重置。M9：同 authing 守卫
-    /// v2.64.8（用户令 2026-12-12 18:46「只要点击 app 里面的任何密钥都要密码」）：
-    /// **每次**点击密钥都重新走系统验证，不复用会话内的 valueAuthOK；取消/失败一律不打开详情。
+    /// 看／复制明文有两条验证门，语义不同，都保留：
+    ///   - 本函数 `authEveryTime`（列表掩码点击）：**每次**都走系统验证，不复用任何缓存；
+    ///   - `withValueAuth`（详情看值／复制）：**会话级有效**——解锁时置 valueAuthOK，锁定时作废。
+    /// BE-25 的「30 秒有效期」两条都没采用；取消/失败一律不打开详情。M9：同 authing 守卫。
     func authEveryTime(_ perform: @escaping () -> Void) {
         guard !authing else { showToast("身份验证进行中，请稍候…"); return }
         authing = true
@@ -1936,6 +1946,9 @@ final class VM: ObservableObject {
         }
     }
 
+    /// 详情看值／复制的验证门：**会话级**——valueAuthOK 为真时直接放行；
+    /// 由解锁（requestUnlock）置真，由 lockUI 置假（配合 sessionEpoch 作废在途回调）。
+    /// 更严的逐次验证在 `authEveryTime`（列表掩码点击）。取消/失败一律不打开。
     func withValueAuth(_ perform: @escaping () -> Void) {
         let epoch = sessionEpoch
         if valueAuthOK {

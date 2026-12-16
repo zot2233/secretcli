@@ -5,13 +5,14 @@
 //   1) 非 ASCII 值被 security -w 输出成十六进制；
 //   2) 值出现在进程参数（ps 可见）；
 //   3) 并发写 -U 竞争失败。
-// 用法：secretctl [--service S] [--keychain P] [-q|--quiet] <子命令>
+// 用法：secretctl [--service S] [--keychain P] [-q|--quiet] [--require-acl] <子命令>
 //   list | get KEY | exists KEY | delete KEY | set KEY [--stdin-file P]
-//   | pairs | migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
+//   | pairs [--exclude-master]
+//   | migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
 //   | --help | -h | --version
 // 退出码：
 //   0 成功 / 1 未找到 / 2 用法或变量名非法 / 3 值含换行或 NUL / 4 输入文件不存在
-//   5 值为空 / 6 钥匙串错误（含删除失败）/ 7 条目不存在或 migrate 失败
+//   5 值为空 / 6 钥匙串错误（含删除失败、ACL 建立失败且给了 --require-acl）/ 7 条目不存在或 migrate 失败
 //   11 pairs 专用：部分条目被跳过（读取失败/空值/非 UTF-8），其余条目已正常输出（P1-6）
 //
 // 2026-12-13 修复要点（对应裁决编号）：
@@ -38,25 +39,28 @@ func errLine(_ s: String) { STDERR.write((s + "\n").data(using: .utf8)!) }
 func die(_ s: String, _ code: Int32) -> Never { errLine(s); exit(code) }
 
 let USAGE = """
-用法：secretctl [--service S] [--keychain P] [-q|--quiet] <子命令>
+用法：secretctl [--service S] [--keychain P] [-q|--quiet] [--require-acl] <子命令>
   list                                  列出全部键名（不含值）
   get KEY                               输出值（协议：值后恰好追加 1 个 LF）
   exists KEY                            存在 rc=0；不存在 rc=1；故障 rc=6
   set KEY [--stdin-file P]              从 stdin 或 600 临时件写入（值禁换行/NUL）
   delete KEY                            删除条目
-  pairs                                 内部接口：KEY<TAB>VALUE（跳过空值/非 UTF-8/多行值，汇总写 stderr）
+  pairs [--exclude-master]              内部接口：KEY<TAB>VALUE（跳过空值/非 UTF-8/多行值，汇总写 stderr；
+                                        --exclude-master 另跳过 *_MASTER 主密码类，跳过不计入 rc）
   migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
                                         从登录钥匙串搬到 --keychain 指定库
+  --require-acl                         建 ACL 失败即中止写入（rc=6），不静默降级为默认访问控制
   --help | -h                           本帮助
   --version                             版本
 退出码：0 成功 / 1 未找到 / 2 用法或名非法 / 3 值含换行或 NUL / 4 输入文件不存在
-        5 值为空 / 6 钥匙串错误（含删除失败）/ 7 条目不存在或 migrate 失败
+        5 值为空 / 6 钥匙串错误（含删除失败、--require-acl 下 ACL 建立失败）/ 7 条目不存在或 migrate 失败
         11 pairs 部分跳过（其余条目已输出，跳过项明细见 stderr）
 """
 func printUsage() { print(USAGE) }
 
 var service = "aisandbox-secrets"
 var quiet = false
+var requireACL = false
 var keychainPath: String? = nil
 var args = Array(CommandLine.arguments.dropFirst())
 // 解析全局开关（允许出现在子命令前后任意位置）
@@ -71,6 +75,8 @@ while i < args.count {
         keychainPath = args[i + 1]; args.removeSubrange(i...i + 1)
     case "--quiet", "-q":
         quiet = true; args.remove(at: i)
+    case "--require-acl":
+        requireACL = true; args.remove(at: i)
     default:
         i += 1
     }
@@ -131,7 +137,9 @@ func sha8(_ d: Data) -> String {
 // C-31：目录/锁文件失败不再静默降级为无锁执行。
 let lockDir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox")
 do {
-    try FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+    // F12b：状态目录按 0700 建（此前受进程 umask 影响，可能落到 0755）
+    try FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
 } catch {
     die("无法创建状态目录：\(lockDir)（\(error.localizedDescription)）", 6)
 }
@@ -211,6 +219,8 @@ func itemExists(_ key: String) -> Bool {
 /// 明文查看的认证门不在钥匙串层，而在 GUI（SecretManager.swift 的 withValueAuth，
 /// LAContext.deviceOwnerAuthentication，可 Apple Watch／Touch ID／登录密码，会话内缓存一次）。
 func selfTrustPath() -> String? {
+    // F9：AISANDBOX_TRUSTED_APP_PATH 仅供排障（可把信任锚指到别处），常规环境不要设置；
+    // 未设时按 argv0 推导，调用方无法借此放宽信任范围。
     if let p = ProcessInfo.processInfo.environment["AISANDBOX_TRUSTED_APP_PATH"], !p.isEmpty {
         return p
     }
@@ -220,15 +230,25 @@ func selfTrustPath() -> String? {
     return url.path
 }
 
-func makeTrustedAccess(_ label: String) -> SecAccess? {
-    guard let path = selfTrustPath() else { return nil }
+/// R-8：失败原因必须能说出来。旧版返回 nil 后静默不带 ACL 写入，
+/// 结果是条目退回「逐条弹 login 钥匙串密码」，用户以为是随机故障。
+func makeTrustedAccess(_ label: String) -> (SecAccess?, String) {
+    guard let path = selfTrustPath() else { return (nil, "无法确定可信程序路径") }
     var trusted: SecTrustedApplication?
-    guard SecTrustedApplicationCreateFromPath(path, &trusted) == errSecSuccess,
-          let t = trusted else { return nil }
+    let s1 = SecTrustedApplicationCreateFromPath(path, &trusted)
+    guard s1 == errSecSuccess, let t = trusted else {
+        return (nil, "SecTrustedApplicationCreateFromPath(\(path)) OSStatus \(s1)")
+    }
     var access: SecAccess?
-    guard SecAccessCreate(label as CFString, [t] as CFArray, &access) == errSecSuccess,
-          let a = access else { return nil }
-    return a
+    let s2 = SecAccessCreate(label as CFString, [t] as CFArray, &access)
+    guard s2 == errSecSuccess, let a = access else { return (nil, "SecAccessCreate OSStatus \(s2)") }
+    return (a, "")
+}
+
+/// ACL 建立失败时的统一出口：默认告警并继续（保持向后兼容），给了 --require-acl 则中止写入。
+func aclFailure(_ key: String, _ why: String) {
+    errLine("ACL 建立失败：\(why)，\(service)/\(key) 将使用默认访问控制（可能逐条弹框）")
+    if requireACL { die("--require-acl：ACL 建立失败，已中止写入（\(why)）", 6) }
 }
 
 func writeData(_ key: String, _ data: Data) {
@@ -246,8 +266,11 @@ func writeData(_ key: String, _ data: Data) {
                 add.removeValue(forKey: kSecMatchSearchList as String)
                 if let kc = loadExplicitKC() { add[kSecUseKeychain as String] = kc }
                 // 免弹锚点：显式 ACL 绑定安装路径，而不是隐式绑定本次构建的 cdhash
-                if let acc = makeTrustedAccess("\(service)/\(key)") {
+                let (acc, aclWhy) = makeTrustedAccess("\(service)/\(key)")
+                if let acc = acc {
                     add[kSecAttrAccess as String] = acc
+                } else {
+                    aclFailure(key, aclWhy)   // R-8：不再静默降级
                 }
                 add[kSecValueData as String] = data
                 let s2 = SecItemAdd(add as CFDictionary, nil)
@@ -342,7 +365,12 @@ case "pairs":
     // P1-6（2026-12-13）：逐条容错——单条读取失败（含钥匙串 ACL 拒读，OSStatus -128）
     // 不再整轮 die(6)，只跳过该条并记账；其余条目正常输出，最终以 rc=11 报「部分跳过」。
     var emptySkip = 0, utf8Skip = 0, readFail = 0, lineSkip = 0, invalidSkip = 0
+    // F13：--exclude-master 让「默认不输出主密码类」落在后端这一层；跳过不计入 rc，
+    // 以免改变注入器现有的 rc=11 语义（注入器自己也过滤，两者互不依赖）。
+    let excludeMaster = rest.contains("--exclude-master")
+    var masterSkip = 0
     for k in listKeys() {
+        if excludeMaster && k.contains("_MASTER") { masterSkip += 1; continue }
         // B-6（增量复审）：键名不合法（含 TAB/空格/外来 account）会破坏「KEY<TAB>VALUE」行协议，
         // 这里按跳过记账，绝不把未校验的键名写进协议流。
         guard isValidKey(k) else {
@@ -369,6 +397,7 @@ case "pairs":
         out("\(k)\t\(s)")
     }
     let skipped = emptySkip + utf8Skip + readFail + lineSkip + invalidSkip
+    if masterSkip > 0 { errLine("已按 --exclude-master 跳过主密码类键 \(masterSkip) 条") }
     if skipped > 0 {
         errLine("pairs 跳过 \(skipped) 条（读取失败 \(readFail)／空值 \(emptySkip)／非 UTF-8 \(utf8Skip)／多行 \(lineSkip)／键名非法 \(invalidSkip)），其余条目已输出")
         exit(11)
@@ -491,8 +520,11 @@ case "migrate-from-login":
                                   kSecValueData as String: d,
                                   kSecUseKeychain as String: tgt]
         // 免弹锚点：迁移进目标库的条目同样绑定安装路径，而不是本次构建的 cdhash
-        if let acc = makeTrustedAccess("\(service)/\(k)") {
-            add[kSecAttrAccess as String] = acc
+        let (tacc, taclWhy) = makeTrustedAccess("\(service)/\(k)")
+        if let tacc = tacc {
+            add[kSecAttrAccess as String] = tacc
+        } else {
+            aclFailure(k, taclWhy)   // R-8：迁移链同样不得静默降级
         }
         var st = withLock { SecItemAdd(add as CFDictionary, nil) }
         if st == errSecDuplicateItem {

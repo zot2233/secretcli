@@ -16,16 +16,26 @@
 #
 # 私钥丢失即无法恢复：请把 ~/.config/aisandbox/age.key 单独备份到离线介质。
 #
+# 2026-12-16（R-5 / R-9a）：
+#   STORE 改为「脚本同目录优先、$HOME/.local/bin/secretcli 回落」，与 memory_inject.py 同口径；
+#   新增收件人指纹固定（$HOME/.config/aisandbox/age.pub.fingerprint，600）：首次写入，
+#   之后公钥一变即 exit 9 且不产生新归档（无人值守 fail-closed），人工轮换用 AISANDBOX_AGE_ROTATE=1。
+#
 # 用法：secretcli export（不接受参数）
 set -eu
 umask 077
-STORE="$HOME/.local/bin/secretcli"
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# R-9a：三件套装在同一处时永远用本目录的后端，不再硬编码回 ~/.local/bin 而读错库。
+if [ -x "$HERE/secretctl" ]; then STORE="$HERE/secretctl"
+elif [ -x "$HERE/secretcli" ]; then STORE="$HERE/secretcli"
+else STORE="$HOME/.local/bin/secretcli"; fi
 OUTDIR="${AISANDBOX_EXPORT_DIR:-$HOME/.config/aisandbox/exports}"
 AGEKEY="$HOME/.config/aisandbox/age.key"
 AGEPUB="$HOME/.config/aisandbox/age.pub"
+FPFILE="${AISANDBOX_AGE_FINGERPRINT:-$HOME/.config/aisandbox/age.pub.fingerprint}"
 KEEP=30
 
-[ -x "$STORE" ] || { echo "缺少 secretcli" >&2; exit 9; }
+[ -x "$STORE" ] || { echo "缺少 secretcli（同目录 secretctl/secretcli 与 $HOME/.local/bin/secretcli 均不可用）" >&2; exit 9; }
 AGE=$(command -v age 2>/dev/null || true)
 [ -n "$AGE" ] || AGE=/opt/homebrew/bin/age
 [ -x "$AGE" ] || { echo "缺少 age。安装：brew install age" >&2; exit 9; }
@@ -37,6 +47,35 @@ elif [ -f "$AGEKEY" ]; then
   PUB=$(grep -m1 '^# public key:' "$AGEKEY" | awk '{print $NF}')
 fi
 [ -n "$PUB" ] || { echo "缺少公钥：请把 age 公钥写入 ${AGEPUB}（或保留 ${AGEKEY}）" >&2; exit 9; }
+
+# 收件人指纹（R-5 / D4）：sha256(规范化公钥文本)，与换行/行尾空白无关。
+pub_fingerprint() {
+  if command -v shasum >/dev/null 2>&1; then printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then printf '%s' "$1" | sha256sum | awk '{print $1}'
+  else printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
+FP=$(pub_fingerprint "$PUB")
+FPOLD=""
+if [ -f "$FPFILE" ]; then FPOLD=$(head -n 1 "$FPFILE" | tr -d '[:space:]'); fi
+FPDIR=${FPFILE%/*}
+if [ "$FPDIR" = "$FPFILE" ]; then FPDIR=.; fi
+ROTATE="${AISANDBOX_AGE_ROTATE:-0}"
+if [ "$ROTATE" = "1" ]; then
+  mkdir -p "$FPDIR"
+  printf '%s\n' "$FP" > "$FPFILE"
+  chmod 600 "$FPFILE" 2>/dev/null || true
+  echo "已轮换收件人指纹（旧：${FPOLD:-无}／新：${FP}）" >&2
+elif [ -z "$FPOLD" ]; then
+  mkdir -p "$FPDIR"
+  printf '%s\n' "$FP" > "$FPFILE"
+  chmod 600 "$FPFILE" 2>/dev/null || true
+  echo "已固定收件人公钥指纹：${FP}（${FPFILE}，600）" >&2
+elif [ "$FPOLD" != "$FP" ]; then
+  echo "收件人公钥已变更：旧指纹 ${FPOLD}，新指纹 ${FP}——已中止导出，未产生新归档" >&2
+  echo "若确认是人工轮换，请显式重跑：AISANDBOX_AGE_ROTATE=1 secretcli export" >&2
+  exit 9
+fi
 
 # 清理超时残留（SIGKILL 遗留的明文临时件；只按本工具前缀，只清 60 分钟前的）
 find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'aisandbox-plain.*' -type f -mmin +60 -exec rm -f {} \; 2>/dev/null || true
