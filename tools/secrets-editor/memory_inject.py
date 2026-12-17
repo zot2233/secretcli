@@ -102,10 +102,15 @@ def delete_key(k):
     否则当 BIN 回落到 `~/.local/bin/secretcli`（wrapper，删除默认先备份）时，
     purge 会逐条触发全库导出备份：无 age 时 delete 直接 rc=8、一条也删不掉，
     有 age 时每条 purge 都产出一份全库归档。
-    `--no-backup` 由 wrapper（secret_store.sh）识别；若 BIN 是同目录裸
-    secretctl，该尾部参数被安全忽略，两种布局都成立。
+
+    必须带 `--no-inject`（2026-12-17 D-1）：memory 是派生态，删除时不应清 launchd
+    环境里同名的公共变量（wrapper 原 rc=0 分支会无条件 unsetenv）。
+
+    `--no-backup` / `--no-inject` 由 wrapper（secret_store.sh）识别；若 BIN 是同目录
+    裸 secretctl，二者作为尾部参数被安全忽略（secretctl.swift delete 只取 rest.first），
+    两种布局都成立。
     """
-    r = _run(["delete", k, "--no-backup"], timeout=60)
+    r = _run(["delete", k, "--no-backup", "--no-inject"], timeout=60)
     return r.returncode
 
 
@@ -125,7 +130,7 @@ def set_value(k, text, td):
     with open(p, "w", encoding="utf-8") as f:
         f.write(base64.b64encode(text.encode("utf-8")).decode("ascii"))
     try:
-        return _run(["set", k, "--stdin-file", p]).returncode
+        return _run(["set", k, "--stdin-file", p, "--no-inject"]).returncode
     finally:
         try:
             os.unlink(p)

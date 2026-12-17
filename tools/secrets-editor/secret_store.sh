@@ -9,7 +9,7 @@
 #   - 写入/删除带文件锁与 6 次重试，并发安全。
 #
 # 对外接口（白名单，未知子命令一律拒绝）：
-#   list | get KEY | set KEY [--stdin-file P] | delete KEY [--no-backup] | exists KEY
+#   list | get KEY | set KEY [--stdin-file P] [--no-inject] | delete KEY [--no-backup] [--no-inject] | exists KEY
 #   | status KEY | has KEY | lens | export
 #   内部接口：pairs（一次输出全部明文，仅登录注入器可用；须 AISANDBOX_ALLOW_PAIRS=1）
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
@@ -102,7 +102,12 @@ case "$CMD" in
 
   set)
     KEY="${1:-}"
-    [ -n "$KEY" ] || { echo "usage: secretcli set KEY [--stdin-file P]" >&2; exit 2; }
+    [ -n "$KEY" ] || { echo "usage: secretcli set KEY [--stdin-file P] [--no-inject]" >&2; exit 2; }
+    # --no-inject（2026-12-17 D-1）：只写库 + 回读校验，不写 launchd 环境、不记注入清单。
+    # 供 memory 镜像等派生态使用。该尾部参数会随 runbin 转发给裸 secretctl，
+    # 而 secretctl.swift set 只取 rest.first 与 --stdin-file、忽略其余参数，两种布局都成立。
+    NOINJ=0
+    for _a in "$@"; do if [ "$_a" = "--no-inject" ]; then NOINJ=1; fi; done
     # 1) 写库（值经 stdin / 600 临时件，不进 argv）
     set +e
     runbin set "$@"
@@ -119,6 +124,8 @@ case "$CMD" in
     case "$KEY" in
       *_MASTER*) exit 0 ;;
     esac
+    # 3b) --no-inject：写入 + 回读校验已完成，不触环境即返回（D-1：memory 镜像不写环境变量）
+    if [ "$NOINJ" -eq 1 ]; then exit 0; fi
     # 4) 并发删除复查（2026-12-16 R-2：显式取 rc，三态不再合并）
     #    1＝确认不存在（真·并发删除）⇒ rc=9；6/其它＝无法确认状态 ⇒ rc=6，文案不得断言「并发删除」
     set +e
@@ -145,13 +152,15 @@ case "$CMD" in
 
   delete|unset)
     KEY="${1:-}"
-    [ -n "$KEY" ] || { echo "usage: secretcli delete KEY [--no-backup]" >&2; exit 2; }
+    [ -n "$KEY" ] || { echo "usage: secretcli delete KEY [--no-backup] [--no-inject]" >&2; exit 2; }
     shift
     NOBK=0
+    NOINJ=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --no-backup) NOBK=1; shift ;;
-        *) echo "未知选项：$1（delete 只接受 --no-backup）" >&2; exit 2 ;;
+        --no-inject) NOINJ=1; shift ;;
+        *) echo "未知选项：$1（delete 只接受 --no-backup / --no-inject）" >&2; exit 2 ;;
       esac
     done
     # 0) 删除前备份（2026-12-16 R-1 / D6）：与 README 的全局承诺一致，备份失败即不删。
@@ -184,7 +193,7 @@ case "$CMD" in
     set -e
     if [ "$DRC" -eq 7 ]; then
       # 条目本就不存在。P2-3：只清本工具注入清单里的名字；公共变量（系统/别家设置）一律不碰。
-      if reg_has "$KEY"; then
+      if [ "$NOINJ" -eq 0 ] && reg_has "$KEY"; then
         if "$LC" unsetenv "$KEY" 2>/dev/null; then
           reg_del "$KEY"
           echo "条目本就不存在，已清除本工具注入的环境残留" >&2
@@ -196,12 +205,17 @@ case "$CMD" in
       exit 7
     fi
     [ "$DRC" -eq 0 ] || exit "$DRC"
-    # 环境变量清除失败如实报 rc=10（旧值残留到重启；重启后登录注入会重建）
-    if "$LC" unsetenv "$KEY" 2>/dev/null; then
-      reg_del "$KEY"
-    else
-      echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
-      exit 10
+    # D-2（2026-12-17）：与 rc=7 分支对称——只清「本工具注入清单」（REG）里的名字，
+    # 绝不无条件 unsetenv，否则会误清别家/别服务设的同名公共环境变量。
+    if [ "$NOINJ" -eq 1 ]; then exit 0; fi
+    if reg_has "$KEY"; then
+      # 环境变量清除失败如实报 rc=10（旧值残留到重启；重启后登录注入会重建）
+      if "$LC" unsetenv "$KEY" 2>/dev/null; then
+        reg_del "$KEY"
+      else
+        echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
+        exit 10
+      fi
     fi
     ;;
 
