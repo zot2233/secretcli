@@ -95,7 +95,17 @@ def get_value(k):
 
 
 def delete_key(k):
-    r = _run(["delete", k], timeout=60)
+    """清掉注入镜像条目。
+
+    必须带 `--no-backup`：`aisandbox-memory` 只是记忆总册的派生态，源件是
+    `~/.config/aisandbox/memory-book.md`，无需再为每条做全库 age 备份。
+    否则当 BIN 回落到 `~/.local/bin/secretcli`（wrapper，删除默认先备份）时，
+    purge 会逐条触发全库导出备份：无 age 时 delete 直接 rc=8、一条也删不掉，
+    有 age 时每条 purge 都产出一份全库归档。
+    `--no-backup` 由 wrapper（secret_store.sh）识别；若 BIN 是同目录裸
+    secretctl，该尾部参数被安全忽略，两种布局都成立。
+    """
+    r = _run(["delete", k, "--no-backup"], timeout=60)
     return r.returncode
 
 
