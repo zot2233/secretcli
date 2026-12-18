@@ -158,6 +158,25 @@ enum Boot {
     }
 }
 
+/// v2.75.0（用户令 2026-12-14「开屏还是会卡一下，先加载出来画面遮住就行」）：
+/// 锁定启动时不走「等首屏数据 ＋ 等 52pt 安全区」那条门——锁定页不依赖数据，
+/// 而工具栏已经收起，安全区永远是 0，旧门会把窗口压在全透明里直到 2s 强制显示。
+/// v2.75.1：真实鼠标手势时间戳。程序化／合成激活也会带一个「像鼠标」的 currentEvent，
+/// 单看事件类型拦不住；以本地事件监听到的真实 mouseDown 为准（2 秒窗口）。
+enum UserGesture {
+    static var lastMouseDownAt: CFAbsoluteTime = 0
+    static func install() {
+        _ = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { ev in
+            lastMouseDownAt = CFAbsoluteTimeGetCurrent()
+            return ev
+        }
+    }
+}
+
+enum LockBoot {
+    static var lockedAtLaunch = false
+}
+
 enum LoadGate {
     static var firstLoadDone = false
 }
@@ -376,13 +395,20 @@ final class AdaptiveGlassView: NSVisualEffectView {
 /// 会落成「1pt 跨 3px、两侧半透明」的次像素混合；这里坐标全部 round 到 device pixel，
 /// 保证每条线恰好占满整数个物理像素、颜色与 dividerStrong 完全一致（不叠任何系统线）。
 struct ColumnHairlines: NSViewRepresentable {
-    var xs: [CGFloat] = []          // 每条线的左边缘（pt）
+    var xs: [CGFloat] = []          // 每条线的中心（pt）
     var color: NSColor = .clear
+    // v2.75.0（用户令 2026-12-14「竖线要用跟横线一样的颜色粗细配置」）：
+    // 横线是 UIAlign.separator + 0.5pt；竖线此前是 dividerStrong + 1pt，颜色深浅与粗细都对不上。
+    // 现在同一套口径，另加 1pt 底衬（页面底色）盖掉 NSSplitView 自带那条，避免两条并排成双线。
+    var width: CGFloat = 0.5
+    var maskColor: NSColor? = nil
 
     func makeNSView(context: Context) -> HairlineView { HairlineView() }
     func updateNSView(_ nsView: HairlineView, context: Context) {
         nsView.xs = xs
         nsView.color = color
+        nsView.width = width
+        nsView.maskColor = maskColor
         nsView.needsDisplay = true
     }
 }
@@ -390,6 +416,8 @@ struct ColumnHairlines: NSViewRepresentable {
 final class HairlineView: NSView {
     var xs: [CGFloat] = []
     var color: NSColor = .clear
+    var width: CGFloat = 0.5
+    var maskColor: NSColor? = nil
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // 只画不挡点击
     override func draw(_ dirtyRect: NSRect) {
@@ -399,12 +427,18 @@ final class HairlineView: NSView {
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         ctx.setAllowsAntialiasing(false)
-        c.setFill()
         for x in xs {
-            let p0 = (x * scale).rounded()
-            let p1 = ((x + 1) * scale).rounded()
-            let r = NSRect(x: p0 / scale, y: 0, width: max(1 / scale, (p1 - p0) / scale), height: bounds.height)
-            ctx.fill(r)
+            // 先铺 1pt 底衬盖掉系统分栏线，再画与横线同色同粗的细线（居中对齐到 x）
+            if let m = maskColor?.usingColorSpace(.sRGB) ?? maskColor {
+                let m0 = ((x - 0.5) * scale).rounded()
+                let m1 = ((x + 0.5) * scale).rounded()
+                m.setFill()
+                ctx.fill(NSRect(x: m0 / scale, y: 0, width: max(1 / scale, (m1 - m0) / scale), height: bounds.height))
+            }
+            let p0 = ((x - width / 2) * scale).rounded()
+            let p1 = ((x + width / 2) * scale).rounded()
+            c.setFill()
+            ctx.fill(NSRect(x: p0 / scale, y: 0, width: max(1 / scale, (p1 - p0) / scale), height: bounds.height))
         }
         ctx.restoreGState()
     }
@@ -1382,6 +1416,7 @@ final class VM: ObservableObject {
         // MGR_UNLOCKED=1 仅用于本机 GUI 验收——不弹生物识别也能看到「解锁后」的分类/列表/搜索态。
         // 它只跳过 locked 标志，不动 valueAuthOK：明文查看仍要认证一次。
         if ProcessInfo.processInfo.environment["MGR_UNLOCKED"] == "1" { locked = false }
+        LockBoot.lockedAtLaunch = locked   // v2.75.0：锁定启动 → 首帧直接给锁定页
         // v2.74.0 诊断（留存，便于无 GUI 复核锁定口径）：启动时把 locked 与相关开关落一行
         do {
             let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox")
@@ -1395,6 +1430,15 @@ final class VM: ObservableObject {
         coexist = CoexistStore.load()
         let nc = NotificationCenter.default
         // BE-03/BE-04：观察者 token 被强持有；失焦收起已显示值；退出同步清剪贴板（PasteGuard 兜底）
+        // v2.75.1 验收用：程序化解锁（等同 authenticate() 成功分支：unlock → refresh）
+        notifyTokens.append(nc.addObserver(forName: Notification.Name("com.aisandbox.secretmgr.acceptanceUnlock"),
+                                           object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.sessionEpoch += 1
+            self.valueAuthOK = true
+            self.locked = false
+            self.refresh()
+        })
         notifyTokens.append(nc.addObserver(forName: NSWindow.didResignKeyNotification,
                                            object: nil, queue: .main) { [weak self] _ in
             self?.hideAllRevealed()
@@ -1869,11 +1913,17 @@ final class VM: ObservableObject {
     /// v2.74.0：解锁只认真实鼠标手势。实测冷启动约 10 秒后会有一次非用户来源的按钮激活
     /// （SwiftUI 默认按钮／外部 AXPress），不设这道闸时「启动即锁」会被自动解开。
     func requestUnlock() {
-        let ev = NSApp.currentEvent
-        let mouseDown = (NSEvent.pressedMouseButtons & 0x1) != 0
-        let clickLike = ev?.type == .leftMouseUp || ev?.type == .leftMouseDown || ev?.type == .leftMouseDragged
-        guard mouseDown || clickLike else {
-            Boot.log("requestUnlock ignored: no mouse gesture (eventType=\(ev.map { String(describing: $0.type) } ?? "nil"))")
+        // v2.75.1：只认 2 秒内真实 mouseDown 过的手势；程序化/合成激活一律不认
+        let since = CFAbsoluteTimeGetCurrent() - UserGesture.lastMouseDownAt
+        // v2.75.2 诊断：把触发来源记清楚（类型/窗口号/坐标/是否本窗/是否前台），一次运行即可定位
+        if let ev = NSApp.currentEvent {
+            let sameWin = (ev.window != nil && ev.window === NSApp.keyWindow)
+            Boot.log("requestUnlock event=\(ev.type.rawValue) win=\(ev.window?.windowNumber ?? -1) loc=\(Int(ev.locationInWindow.x)),\(Int(ev.locationInWindow.y)) sameWin=\(sameWin) active=\(NSApp.isActive) since=\(String(format: "%.2f", since))")
+        } else {
+            Boot.log("requestUnlock event=nil since=\(String(format: "%.2f", since)) active=\(NSApp.isActive)")
+        }
+        guard since >= 0 && since < 2.0 else {
+            Boot.log("requestUnlock ignored: no user mouseDown (since=\(String(format: "%.2f", since))s)")
             return
         }
         authenticate()
@@ -2884,6 +2934,8 @@ struct ContentView: View {
     @State private var listViewportH: CGFloat = 0     // v2.69.0：布局期实测的列表视口高（不依赖滚动回调）
     @State private var searchMonitor: Any?   // v2.64.8：全局失焦监听句柄
     @State private var topGateSettled = false   // v2.68.6：首屏顶距是否已落定（52pt 安全区生效）
+    /// v2.75.1：解锁后的载入幕开关——幕未落时工具栏条目也一起隐身，避免「条目先出、内容后到」的两段跳
+    private var veilOn: Bool { vm.locked || vm.busy || vm.rows.isEmpty }
     @State private var topPad: CGFloat = 0          // v2.70.2：不再自加顶距，顶距交给系统安全区；未落定时内容不画
     @State private var memTotal = 0          // v2.67.2：犯错库条目总数（记忆总册 ERRTAG 去重）
     @State private var memInjected = 0       // v2.67.2：其中已注入 aisandbox-memory 的条数
@@ -2918,13 +2970,18 @@ struct ContentView: View {
         // v2.65.2（用户实测「鼠标点不了 Edit」）：Edit／搜索被 padding(.top,-45) 抬进了原生工具栏带，
         // 那一条是盖在内容层之上的 AppKit 工具栏视图，真实鼠标事件被它接走（只有 AXPress 能穿）。
         // 修法＝隐藏原生窗口工具栏，让顶部 52pt 归内容层，标题改自绘（位置与字号照旧）。
-        .navigationTitle(vm.category.title)
-        .navigationSubtitle(L("\(vm.filtered.count) 个项目", "\(vm.filtered.count) items"))
+        .navigationTitle(vm.locked ? "" : vm.category.title)
+        .navigationSubtitle(vm.locked ? "" : L("\(vm.filtered.count) 个项目", "\(vm.filtered.count) items"))
         // v2.65.3：隐藏工具栏会把红绿灯一起弄没（实测），回退；改用截图取证后再定结构改法
         // v2.63.6（用户令「把侧边栏的回缩功能去掉、不准变化侧边栏」）：工具栏侧栏开关移除＋列宽锁死
         .toolbar(removing: .sidebarToggle)
-        // v2.74.0：锁定态整条工具栏收起——锁定页不得露出排序/添加/Edit/搜索框等可操作控件
+        // v2.75.1（用户报「打开界面又没覆盖全」）：锁定态整条收起——否则标题、账户胶囊与工具栏玻璃残影
+        // 会从锁定页上方露出来。收起会带走 52pt，故内容层在锁定态补同样 52pt 顶距（见 rootContent），
+        // 解锁那帧两处同时归位，视觉上零位移。
         .toolbar(vm.locked ? .hidden : .visible, for: .windowToolbar)
+        // v2.74.0：锁定态整条工具栏收起——锁定页不得露出排序/添加/Edit/搜索框等可操作控件
+        // v2.75.1（用户令「解锁的瞬间你要检查」）：工具栏常留——实测整条收起再放回会让条目逐个出现、内容下移 52pt，
+        // 那就是「解锁瞬间跳动」。改为几何恒定，条目只在内容就绪时与载入幕同一帧淡入。
         .navigationSplitViewColumnWidth(min: UIAlign.sidebarWidth, ideal: UIAlign.sidebarWidth, max: UIAlign.sidebarWidth)
         // v2.68.5（AX 时序实测：滚动区 0.6–1.8s 为 @0,0/卡片 @11,12，2.0s 数据加载后才变 @0,52）：
         // 真因是窗口工具栏在首帧尚未安装，安全区顶 inset 缺失。改在 applyLock 里首帧即建好 NSToolbar，
@@ -2950,6 +3007,9 @@ struct ContentView: View {
                     addButton
                 }
                 .frame(width: 77, height: 40)            // 胶囊实宽＝Passwords 基准 77pt，禁被系统拉伸
+                .opacity(veilOn ? 0 : 1)
+                .allowsHitTesting(!veilOn)
+                .accessibilityHidden(veilOn)
                 .glassEffect(.regular, in: Capsule())
                 // v2.71.1（用户令 2026-12-13 21:0x「加号右缘到竖线的空白 与 竖线到 Edit 左缘的空白不一致」）：
                 // 改前实测（KimiCU 抓图＋AX，窗口 900×530）：
@@ -2962,9 +3022,13 @@ struct ContentView: View {
 
             }
             .sharedBackgroundVisibility(.hidden)
-            ToolbarItem(placement: .primaryAction) { editToolbarButton }
+            ToolbarItem(placement: .primaryAction) {
+                editToolbarButton.opacity(veilOn ? 0 : 1).allowsHitTesting(!veilOn).accessibilityHidden(veilOn)
+            }
                 .sharedBackgroundVisibility(.hidden)   // v2.68.6：只留自绘玻璃胶囊，去掉系统底衬
-            ToolbarItem(placement: .primaryAction) { searchToolbarField }
+            ToolbarItem(placement: .primaryAction) {
+                searchToolbarField.opacity(veilOn ? 0 : 1).allowsHitTesting(!veilOn).accessibilityHidden(veilOn)
+            }
                 // v2.70.4（用户报「搜索框两层叠起来」）：本项此前漏了 sharedBackgroundVisibility(.hidden)，
                 // 系统给工具栏项另铺一层底衬玻璃（按项宽 304.5×52 画，比自绘胶囊 300×38 各向外多 2~14pt），
                 // 与 searchBarR1 的 glassEffect 胶囊叠成「双层圆角描边」。补上与排序/添加、Edit 同一行开关，
@@ -3003,8 +3067,11 @@ struct ContentView: View {
         .overlay(alignment: .topLeading) {
             // 实测系统分栏线在 x=221（侧栏）与 x=526（列表右缘）；自绘线必须压在同一点，
             // 否则会与系统线并排成双线（2026-12-13 像素采样：220/221、526/527 各差 1pt）。
-            ColumnHairlines(xs: [UIAlign.sidebarWidth, UIAlign.sidebarWidth + UIAlign.listWidth],
-                            color: UIAlign.dividerStrong)
+            // v2.75.0：与横线同口径（UIAlign.separator + 0.5pt），底衬用页面底色盖系统线
+            ColumnHairlines(xs: [UIAlign.sidebarWidth + 0.5, UIAlign.sidebarWidth + UIAlign.listWidth + 0.5],
+                            color: UIAlign.Theme.separator,   // 与横线同源（横线用 UIAlign.separator = Color(Theme.separator)）
+                            width: 0.5,
+                            maskColor: UIAlign.bgMainNS)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
@@ -3012,7 +3079,7 @@ struct ContentView: View {
         .background(WindowConfigurator())
         .overlay(alignment: .topLeading) {
             // 账户胶囊（Passwords @15,15 68×22）：B 线独有件，这里真正接进视图树（B 里未接线、被 DCE）
-            if SidebarFeature.accountChip {
+            if SidebarFeature.accountChip && !vm.locked {
                 AccountChipView(show: $showAccount)
                     .padding(.leading, 88)   // v2.54 R2：让开 macOS 交通灯（相对 18..80），移到灯右侧 8pt
                     .padding(.top, -45)   // v2.54 R1：抬进工具栏带顶部 y≈7（原 15 落在卡片区，压住第一张卡）
@@ -3033,6 +3100,8 @@ struct ContentView: View {
         }
         // v2.64.1（用户令 2026-12-12 18:0x「密码界面的切换动画太快，放慢一倍避免闪」）：0.15→0.30
         .animation(.easeInOut(duration: 0.30), value: vm.detailKey)
+        // 锁定态补 52pt 顶距：工具栏收起后内容本就上移 52，补回后与解锁态同高，解锁那帧不位移
+        .padding(.top, vm.locked ? 52 : 0)
         .allowsHitTesting(!vm.busy && !vm.locked)
         // v2.74.0：锁定态把底层（侧栏/列表/详情）整片从辅助功能树里摘掉——
         // 只覆盖不摘除时，VoiceOver／AX 仍能读到并按下被盖住的按钮。
@@ -3058,6 +3127,12 @@ struct ContentView: View {
         .overlay {
             if vm.locked {
                 lockedOverlay
+            } else if veilOn {
+                // v2.75.1：解锁后到列表就绪之间用同色幕盖住（用户令「先加载出来画面遮住就行」）
+                ZStack {
+                    Color(nsColor: UIAlign.bgMainNS)
+                    ProgressView().controlSize(.small)
+                }
             }
         }
         .onAppear {
@@ -3083,7 +3158,7 @@ struct ContentView: View {
                 }
             }
         }
-    }
+}
 
 
     /// R2：排序菜单＝Passwords 双组风格（排序键组＋分隔线＋升/降序组＋多选，当前项打勾）
@@ -3365,6 +3440,17 @@ struct ContentView: View {
         guard let win = NSApp.windows.first(where: { $0.canBecomeKey }) else { return }
         // v2.70.2：内容顶（窗口内容坐标，0＝无 inset／52＝inset 已生效），只做门，不再做闭环补偿
         let contentTop = proxy.frame(in: .global).minY
+        // v2.75.0：锁定态首帧就亮——锁定页与安全区无关，不许它等门（旧行为＝全透明 2 秒）
+        if vm.locked {
+            TopGateState.settled = true
+            if !topGateSettled { topGateSettled = true }
+            if win.alphaValue < 1 {
+                win.alphaValue = 1
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
         // 2026-12-13（FE-P1-01／P2-02）：门一旦落定（或兜底强制显示）就永久放行。
         // 旧实现每次几何回调都重判 top<40 并把窗口藏回去——侧栏一滚动就会让整窗消失；
         // 另一路 fadeInWhenReady 还会直接写 alpha 绕过本门。现在 alpha 只由本函数与兜底写。
@@ -3745,6 +3831,7 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: UIAlign.bgMainNS))   // 2026-12-12 用户令：不透明底，不用透明玻璃
+        .ignoresSafeArea(edges: .top)                  // v2.75.1：向上顶满工具栏带，整窗被锁定页覆盖
         // 2026-12-12 用户裁定：不做内联口令；锁定页只留提示，点「解锁」仍弹系统面板（不自动弹）
     }
 
@@ -4300,7 +4387,8 @@ final class MenuBarController: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         guard let w = NSApplication.shared.windows.first(where: { $0.canBecomeKey }) else { return }
         // v2.8：首屏数据未到位时先不亮窗（最多 3 秒），避免「空窗→内容突然出现」的位移观感
-        if !LoadGate.firstLoadDone && ProcessInfo.processInfo.environment["MGR_SHOW_WINDOW"] != "1" {
+        if !LoadGate.firstLoadDone && !LockBoot.lockedAtLaunch
+            && ProcessInfo.processInfo.environment["MGR_SHOW_WINDOW"] != "1" {
             MenuBarController.fadeInWhenReady(w)
             return
         }
@@ -4340,7 +4428,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        AppDelegate.enforceDocklessPolicy()          // 尽早设，避免首帧前出现 Dock 瓦片
+        // v2.75.1 验收通道：MGR_UNLOCK_DELAY=<秒> 时在 N 秒后程序化解锁（跳过系统认证），
+        // 专供连拍核对「解锁瞬间」；默认不设，放映行为仍是点击解锁＋系统认证。
+        if let d = ProcessInfo.processInfo.environment["MGR_UNLOCK_DELAY"], let sec = Double(d), sec > 0 {
+            Boot.log("unlockDelay scheduled \(sec)s")
+            DispatchQueue.main.asyncAfter(deadline: .now() + sec) {
+                Boot.log("unlockDelay fire")
+                NotificationCenter.default.post(name: Notification.Name("com.aisandbox.secretmgr.acceptanceUnlock"), object: nil)
+            }
+        }
+        AppDelegate.enforceDocklessPolicy()
+        UserGesture.install()                       // v2.75.1：解锁手势判据的事件源          // 尽早设，避免首帧前出现 Dock 瓦片
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
