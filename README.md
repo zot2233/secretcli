@@ -65,6 +65,7 @@ install -m 755 export_secrets.sh  "$HOME/.local/bin/export_secrets.sh"
 装在 `~/.config/aisandbox` 这类单脚本位置时走回落；裸 `secretctl` 的默认服务是 legacy `aisandbox-secrets`，
 因此不允许裸调。`memory_inject.py` 是另一套两步解析（同目录 `secretctl` → `~/.local/bin/secretcli` 回落，可用 `SECRETMGR_SECRETCTL` 覆盖），两者不共用。
 `secretcli --service S export` 导出 S 库；`delete` 前的备份与被删库同源（同一 `--service`/`--keychain`）。
+注入登记表按「服务:钥匙串」分区为 `~/.config/aisandbox/.injected_keys.<sha256前12位>`，各服务互不覆盖；旧版全局单列 `.injected_keys` 由 `tools/env-inject/inject_env.sh` 下次运行时一次性迁移并删除。`memory_inject.py purge` 默认只删除记忆总册派生出的托管键（非托管键只告警），确需清空整个 `aisandbox-memory` 服务须显式 `purge --all`，删除前不备份、不可恢复。
 
 ### 3. GUI（可选）
 

@@ -13,7 +13,13 @@
 set -u
 umask 077
 STORE="$HOME/.local/bin/secretcli"
-STATE="$HOME/.config/aisandbox/.injected_keys"
+REG_DIR="$HOME/.config/aisandbox"
+SVC_STATE="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
+# S-3：与 secret_store.sh 同一分区规则（登录注入器固定用默认服务、空 keychain）
+_sha12() { printf '%s' "$1" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1,1,12)}'; }
+STATE="$REG_DIR/.injected_keys.$(_sha12 "$SVC_STATE:")"
+LEGACY_STATE="$REG_DIR/.injected_keys"
+LOCKDIR="$REG_DIR/.injected_keys.lock.d"
 TAB=$(printf '\t')
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
 DRY=0
@@ -27,15 +33,40 @@ export AISANDBOX_ALLOW_PAIRS
 SKIPLOG="${TMPDIR:-/tmp}/aisandbox-pairs.$$"
 ( umask 077; : > "$SKIPLOG" ) || { echo "无法创建临时文件：$SKIPLOG" >&2; exit 1; }
 
+/bin/mkdir -p "$REG_DIR" 2>/dev/null || true
 TMP="$STATE.$$"
 FAILFILE="$STATE.fail.$$"
 # X-02（2026-12-13 推送前审查）：本次被 pairs 跳过的键单独记账，失效清理必须豁免它们——
 # 读不到只是本轮读不到，环境里上一次注入的旧值仍然有效，不得 unsetenv。
 SKIPFILE="$STATE.skip.$$"
-trap '/bin/rm -f "$TMP" "$FAILFILE" "$SKIPFILE" "$SKIPLOG"' EXIT INT TERM HUP
+LOCKED=0
+cleanup_files() {
+  /bin/rm -f "$TMP" "$FAILFILE" "$SKIPFILE" "$SKIPLOG" \
+             "${STATE}.prev.$$" "${STATE}.prev.$$.u" 2>/dev/null || true
+  if [ "${LOCKED:-0}" -eq 1 ]; then /bin/rmdir "$LOCKDIR" 2>/dev/null || true; fi
+}
+trap cleanup_files EXIT INT TERM HUP
 : > "$TMP"
 : > "$FAILFILE"
 : > "$SKIPFILE"
+
+# 与 secret_store.sh 的 reg_add/reg_del 共用一把 mkdir 锁（macOS 无 flock(1)）
+lock_state() {
+  _n=0
+  while ! /bin/mkdir "$LOCKDIR" 2>/dev/null; do
+    _n=$((_n + 1))
+    if [ "$_n" -ge 200 ]; then
+      if [ -z "$(/usr/bin/find "$LOCKDIR" -mmin -2 2>/dev/null)" ]; then
+        /bin/rmdir "$LOCKDIR" 2>/dev/null || true
+        _n=0
+        continue
+      fi
+      return 1
+    fi
+    /bin/sleep 0.05 2>/dev/null || /bin/sleep 1
+  done
+  return 0
+}
 
 OUT=$("$STORE" pairs 2>"$SKIPLOG")
 PRC=$?
@@ -101,25 +132,61 @@ if [ "$INJ" -eq 0 ] && { [ "$SKIPN" -gt 0 ] || [ "$SKIPI" -gt 0 ] || [ "$PRC" -e
   exit 11
 fi
 
+# S-4：落盘与 wrapper 的 reg_add/reg_del 共用同一把锁；持锁内「读旧表 → 合并 → 清理 →
+# 写新表」，不再用 mv 整表覆盖并发追加的登记行（登记丢失会让 ghost 环境变量永不清除）。
+if ! lock_state; then
+  echo "无法取得注入清单锁（${LOCKDIR}），本次不覆盖清单（环境已设置，下次登录重试）" >&2
+  exit 11
+fi
+LOCKED=1
+
+PREV="${STATE}.prev.$$"
+: > "$PREV"
+# 旧版全局单列清单只属于默认服务：并入后由本脚本一次性迁移，删旧件防双写来源
+if [ -f "$LEGACY_STATE" ]; then /bin/cat "$LEGACY_STATE" >> "$PREV" 2>/dev/null || true; fi
+if [ -f "$STATE" ]; then /bin/cat "$STATE" >> "$PREV" 2>/dev/null || true; fi
+if [ -s "$PREV" ]; then
+  /usr/bin/awk '!seen[$0]++' "$PREV" > "$PREV.u" && /bin/mv -f "$PREV.u" "$PREV"
+fi
+
 # 清理上次有、这次没有的环境残留；本轮 setenv 失败的键保留，留待下次或手动清理
-if [ -f "$STATE" ]; then
+if [ -s "$PREV" ]; then
   while IFS= read -r old; do
     [ -n "$old" ] || continue
+    if /usr/bin/grep -qxF "$old" "$TMP" 2>/dev/null; then continue; fi
+    if /usr/bin/grep -qxF "$old" "$FAILFILE" 2>/dev/null; then continue; fi
     # X-02：本轮读不到的键保留旧环境，并继续留在清单里（下次仍可被判为「已注入」）
     if /usr/bin/grep -qxF "$old" "$SKIPFILE" 2>/dev/null; then
       printf '%s\n' "$old" >> "$TMP"
       continue
     fi
-    if ! /usr/bin/grep -qxF "$old" "$TMP" 2>/dev/null &&
-       ! /usr/bin/grep -qxF "$old" "$FAILFILE" 2>/dev/null; then
+    # 本轮 pairs 明确跳过的键（空值/非 UTF-8/多行/非法）：维持 fail-closed，清出环境
+    if /usr/bin/awk -F"$TAB" -v k="$old" '$2==k{f=1} END{exit f?0:1}' "$SKIPLOG" 2>/dev/null; then
       "$LC" unsetenv "$old" 2>/dev/null || true
       echo "已清除失效环境变量：$old" >&2
+      continue
     fi
-  done < "$STATE"
+    # 并发窗口：pairs 快照之后 wrapper 新写入的键不在本轮注入结果里，但库里有——
+    # 向 store 复核，仍在库就保留登记（wrapper 已 setenv），确实不在才按失效清理。
+    if "$STORE" --quiet exists "$old" >/dev/null 2>&1; then
+      printf '%s\n' "$old" >> "$TMP"
+      continue
+    fi
+    "$LC" unsetenv "$old" 2>/dev/null || true
+    echo "已清除失效环境变量：$old" >&2
+  done < "$PREV"
 fi
 
+if [ -s "$TMP" ]; then
+  /usr/bin/awk '!seen[$0]++' "$TMP" > "$TMP.u" && /bin/mv -f "$TMP.u" "$TMP"
+fi
 /bin/mv -f "$TMP" "$STATE"
 /bin/chmod 600 "$STATE" 2>/dev/null || true
+# 一次性迁移：旧单列登记已并入分区 STATE，删旧文件避免两个写者互踩
+if [ -f "$LEGACY_STATE" ]; then /bin/rm -f "$LEGACY_STATE" 2>/dev/null || true; fi
+/bin/rm -f "$PREV" "$PREV.u" 2>/dev/null || true
+/bin/rmdir "$LOCKDIR" 2>/dev/null || true
+LOCKED=0
 
 FAILN=0
 if [ -s "$FAILFILE" ]; then

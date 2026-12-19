@@ -9,6 +9,11 @@
   - apply 按「正文 sha256」比对：已存在但正文变化即覆盖并计 UPDATED（旧版永不更新）；
   - purge 只报实际删除数 PURGED=<n>，失败列键名（不含值）并 rc=1；
   - ERRTAG id 归一化：`.`/`-`→`_`，超 64 字节改为「前缀＋短哈希」，不再必然注入失败。
+2026-12-19（S-6 / S-7）：
+  - entries() 检测归一化碰撞（A.B 与 A-B 都落到 A_B）：后来者改用「前缀_+sha256(raw)[:8]」，
+    不再静默丢条，并打印「id 碰撞：… → 已分离为 …」；
+  - purge 默认只删「记忆总册当前派生出的键」（have ∩ entries），非托管键只告警不删；
+    确需清空整个 aisandbox-memory 服务须显式 `purge --all`（--no-backup，不可恢复）。
 """
 import base64, hashlib, os, re, subprocess, sys, tempfile
 
@@ -43,6 +48,36 @@ def entries():
         print(f"记忆总册不存在：{BOOK}（用 SECRETMGR_MEMORY_BOOK 指定）", file=sys.stderr)
         sys.exit(9)
     cur, buf, out = None, [], []
+    raw_to_key = {}     # 原始 ERRTAG id → 分配后的键名（同一 raw 重复出现仍取同键、后者覆盖正文）
+    key_owner = {}      # 键名 → 原始 id（碰撞检测）
+
+    def alloc_key(raw):
+        if raw in raw_to_key:
+            return raw_to_key[raw]
+        k = norm_key(raw)
+        if k in key_owner and key_owner[k] != raw:
+            base = k
+            h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            cand = ""
+            for n in (8, 16, 24):
+                suffix = "_" + h[:n]
+                cand = base[:KEYMAX - len(suffix)] + suffix
+                if cand not in key_owner:
+                    break
+            else:
+                n = 1
+                while True:
+                    suffix = "_" + h[:8] + str(n)
+                    cand = base[:KEYMAX - len(suffix)] + suffix
+                    if cand not in key_owner:
+                        break
+                    n += 1
+            print(f"id 碰撞：{key_owner[k]} 与 {raw} → 已分离为 {base} / {cand}", file=sys.stderr)
+            k = cand
+        key_owner[k] = raw
+        raw_to_key[raw] = k
+        return k
+
     with open(BOOK, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             m = MARK.match(line)
@@ -50,16 +85,17 @@ def entries():
                 if cur:
                     out.append((cur, "".join(buf)))
                 raw = m.group(1)
-                k = norm_key(raw)
+                first = raw not in raw_to_key
+                k = alloc_key(raw)
                 # 只报键名，不含正文（R-6）
-                if k != raw:
+                if first and k != raw:
                     print(f"归一化条目 ID：{raw} → {k}", file=sys.stderr)
                 cur, buf = k, [line]
             elif cur is not None:
                 buf.append(line)
     if cur:
         out.append((cur, "".join(buf)))
-    # 同 id 取最后一次出现（最新订正版），并保证 ID 唯一
+    # 同 id 取最后一次出现（最新订正版）；碰撞 id 已由 alloc_key 分配不同键，不再互相覆盖
     d = {}
     for k, v in out:
         d[k] = v
@@ -149,13 +185,25 @@ def main():
         print(f"TOTAL={len(e)} INJECTED={len(set(e) & have)}")
         return 0
     if cmd == "purge":
+        purge_all = "--all" in sys.argv[2:]
         have, rc, err = existing()
         if rc != 0:
             print(f"无法确认已注入状态（list rc={rc}），未删除任何条目：{err}", file=sys.stderr)
             return 6
+        managed = set(e)
+        if purge_all:
+            targets = sorted(have)
+            print("purge --all：删除 aisandbox-memory 服务全部键（--no-backup，不可恢复）",
+                  file=sys.stderr)
+        else:
+            targets = sorted(have & managed)
+            unmanaged = sorted(have - managed)
+            if unmanaged:
+                print(f"非托管键 {len(unmanaged)} 个，未处理：{' '.join(unmanaged)}",
+                      file=sys.stderr)
         purged = 0
         failed = []
-        for k in sorted(have):
+        for k in targets:
             drc = delete_key(k)
             if drc == 0:
                 purged += 1

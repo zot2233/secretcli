@@ -38,19 +38,67 @@ BIN="$HERE/secretctl"
 SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
 KC=""
 QUIET=0
-# 注入清单：只记本工具真正注入过的键名（P2-3：删除时只清清单内的名字，绝不碰公共变量）
-REG="$HOME/.config/aisandbox/.injected_keys"
+# 注入清单（2026-12-19 S-3）：按「服务:钥匙串」sha256 前 12 位分区，各服务互不覆盖；
+# 默认服务同时兼容读取旧版全局单列文件 .injected_keys（迁移由 inject_env.sh 落盘时完成）。
+REG_DIR="$HOME/.config/aisandbox"
+LEGACY_REG="$REG_DIR/.injected_keys"
+DEFAULT_SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
+_svc_hash() { printf '%s' "$1" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1,1,12)}'; }
+# REG 必须在解析完 --service/--keychain 之后再计算（见下方选项解析后赋值）
+REG=""
+LOCKDIR="$REG_DIR/.injected_keys.lock.d"
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
-reg_has() { [ -f "$REG" ] && /usr/bin/grep -qxF "$1" "$REG" 2>/dev/null; }
+is_default_scope() { [ -z "$KC" ] && [ "$SVC" = "$DEFAULT_SVC" ]; }
+# 与 inject_env.sh 共用的互斥锁（macOS 无 flock(1)，用 mkdir 原子性；200×0.05s 约 10 秒）
+lock_reg() {
+  /bin/mkdir -p "$REG_DIR" 2>/dev/null || true
+  _n=0
+  while ! /bin/mkdir "$LOCKDIR" 2>/dev/null; do
+    _n=$((_n + 1))
+    if [ "$_n" -ge 200 ]; then
+      if [ -z "$(/usr/bin/find "$LOCKDIR" -mmin -2 2>/dev/null)" ]; then
+        /bin/rmdir "$LOCKDIR" 2>/dev/null || true
+        _n=0
+        continue
+      fi
+      return 1
+    fi
+    /bin/sleep 0.05 2>/dev/null || /bin/sleep 1
+  done
+  return 0
+}
+unlock_reg() { /bin/rmdir "$LOCKDIR" 2>/dev/null || true; }
+reg_has() {
+  if [ -f "$REG" ] && /usr/bin/grep -qxF "$1" "$REG" 2>/dev/null; then return 0; fi
+  if is_default_scope && [ -f "$LEGACY_REG" ] && /usr/bin/grep -qxF "$1" "$LEGACY_REG" 2>/dev/null; then return 0; fi
+  return 1
+}
 reg_add() {
-  reg_has "$1" && return 0
-  printf '%s\n' "$1" >> "$REG"
-  /bin/chmod 600 "$REG" 2>/dev/null || true
+  if lock_reg; then
+    if ! /usr/bin/grep -qxF "$1" "$REG" 2>/dev/null; then
+      printf '%s\n' "$1" >> "$REG"
+      /bin/chmod 600 "$REG" 2>/dev/null || true
+    fi
+    unlock_reg
+  else
+    printf '%s\n' "$1" >> "$REG" 2>/dev/null || true
+    /bin/chmod 600 "$REG" 2>/dev/null || true
+  fi
+}
+_reg_del_from() {
+  [ -f "$1" ] || return 0
+  /usr/bin/awk -v k="$2" '$0 != k' "$1" > "$1.$$" && /bin/mv -f "$1.$$" "$1"
+  /bin/chmod 600 "$1" 2>/dev/null || true
 }
 reg_del() {
-  [ -f "$REG" ] || return 0
-  /usr/bin/awk -v k="$1" '$0 != k' "$REG" > "$REG.$$" && /bin/mv -f "$REG.$$" "$REG"
-  /bin/chmod 600 "$REG" 2>/dev/null || true
+  if lock_reg; then
+    _reg_del_from "$REG" "$1"
+    if is_default_scope; then _reg_del_from "$LEGACY_REG" "$1"; fi
+    unlock_reg
+  else
+    _reg_del_from "$REG" "$1"
+    if is_default_scope; then _reg_del_from "$LEGACY_REG" "$1"; fi
+  fi
 }
 
 [ -x "$BIN" ] || { echo "缺少 secretctl（未编译或路径不对）：$BIN" >&2; exit 9; }
@@ -83,6 +131,9 @@ for _a in "$@"; do
       exit 2 ;;
   esac
 done
+
+# 分区登记文件：把解析后的 SVC/KC 纳入文件名，各服务互不覆盖（S-3）
+REG="$REG_DIR/.injected_keys.$(_svc_hash "$SVC:$KC")"
 
 # 统一调用后端：全局选项在此拼装，调用方无需重复
 runbin() {
@@ -215,6 +266,14 @@ case "$CMD" in
       else
         echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
         exit 10
+      fi
+    elif is_default_scope; then
+      # S-4 兜底：登记表丢行（注入器旧版整表重写等）时仍幂等清理环境，避免明文残留到重启；
+      # 仅限默认服务——S-3 分区后，别的 --service 删同名键不得误清默认库的环境变量。
+      if "$LC" unsetenv "$KEY" 2>/dev/null; then
+        echo "已从钥匙串删除；登记缺失，已按兜底清除环境变量：$KEY" >&2
+      else
+        echo "已从钥匙串删除；登记缺失，环境变量清除失败（重启后自愈）" >&2
       fi
     fi
     ;;
