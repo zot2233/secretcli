@@ -15,10 +15,11 @@
 #   内部接口：pairs（一次输出全部明文，仅登录注入器可用；须 AISANDBOX_ALLOW_PAIRS=1）
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
 #
-# 服务口径（r2 修复 RW-07／RW-11）：
-#   - 只有默认注入服务（AISANDBOX_ENV_SERVICE，默认 aisandbox-secrets.v2）会 launchctl setenv
-#     并写入注入登记表；其他服务（如记忆镜像 aisandbox-memory）只写库＋回读，不碰环境；
-#   - 登记表按服务分区：默认服务＝~/.config/aisandbox/.injected_keys，
+# 服务口径（r2 修复 RW-07／RW-11；r3 卡 6A：接受单注入服务）：
+#   - 注入服务固定为 aisandbox-secrets.v2（ENV_SVC 常量写死，不读环境变量）；只有它会
+#     launchctl setenv 并写入注入登记表；其他服务（记忆镜像 aisandbox-memory 等）只写库＋回读，
+#     不碰环境；legacy 库 aisandbox-secrets 仅经显式 --service 可达，同样只写库、不注入；
+#   - 登记表按服务分区：注入服务＝~/.config/aisandbox/.injected_keys，
 #     其他服务＝~/.config/aisandbox/.injected_keys.<服务名>；delete 只清本分区内的名字。
 #
 # 退出码：
@@ -40,8 +41,9 @@ KC="${AISANDBOX_KCH_KEYCHAIN:-}"
 QUIET=0
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
 REG_DIR="$HOME/.config/aisandbox"
-# 默认注入服务：只有它写 launchd 环境与登记表（r2 RW-07：记忆镜像等服务不再污染环境）
-ENV_SVC="${AISANDBOX_ENV_SERVICE:-aisandbox-secrets.v2}"
+# 唯一注入服务（r3 卡 6A）：常量写死，不读环境变量；设置/改动同名变量不影响注入行为。
+# 只有它写 launchd 环境与登记表（r2 RW-07：记忆镜像等其他服务不再污染环境）。
+ENV_SVC="aisandbox-secrets.v2"
 
 # 登记表锁（r2 RW-08）：与 inject_env.sh 共用同一把锁。
 # macOS 未随系统提供 flock(1)，故优先用 flock，缺失时退回 mkdir 原子占位（同一锁文件语义）。

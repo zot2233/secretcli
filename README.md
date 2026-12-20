@@ -136,9 +136,10 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.env-inject.plist.templat
 launchctl bootstrap gui/$UID "$HOME/Library/LaunchAgents/com.aisandbox.env-inject.plist"
 ```
 
-注入登记表按服务分区：默认注入服务（`AISANDBOX_ENV_SERVICE`，默认 `aisandbox-secrets.v2`）用
-`~/.config/aisandbox/.injected_keys`，其他服务各占 `.injected_keys.<服务名>`；`delete` 只清本分区内的名字。
-只有默认注入服务会 `launchctl setenv` 并登记，`--service aisandbox-memory` 这类服务只写库＋回读，不碰环境。
+注入服务固定为单一值 `aisandbox-secrets.v2`（写死在 `secret_store.sh`，不读环境变量；设置或改动环境变量不影响注入行为）。
+只有它会 `launchctl setenv` 并登记到 `~/.config/aisandbox/.injected_keys`；`--service aisandbox-memory`
+等其他服务只写库＋回读，不碰环境。legacy 库 `aisandbox-secrets` 仅经显式 `--service aisandbox-secrets`
+可达，同样只写库、不注入、不登记。登记表按服务分区：其他服务各占 `.injected_keys.<服务名>`；`delete` 只清本分区内的名字。
 登记表与注入器共用一把锁（`.injected_keys.lock`），注入器持锁「重读-清理-合并写回」，并发 `set` 的新键不会被丢。
 macOS 未随系统提供 `flock(1)`，脚本在 `flock` 缺失时退回同一锁文件的 `mkdir` 原子占位实现。
 
@@ -181,7 +182,8 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.vault-sync.plist.templat
 ```sh
 sh   tools/env-inject/selftest.sh              # 注入器：逐条容错／全灭保护／并发合并
 sh   tools/secrets-editor/test_registry_partition.sh
-     # 登记表分区、共用锁与丢更新、delete 对称、export service 透传、多布局回落、plist 模板
+     # 登记表分区、共用锁与丢更新、delete 对称、export service 透传、多布局回落、plist 模板、
+     # 单一注入服务（环境变量不再影响注入、legacy 服务只写库）
 python3 tools/secrets-editor/test_memory_inject.py
      # ERRTAG 冲突与映射、摘要比对 UPDATED、list 故障非 0、purge 备份与计数
 ```
@@ -191,7 +193,6 @@ python3 tools/secrets-editor/test_memory_inject.py
 | 变量 | 作用 | 默认 |
 |---|---|---|
 | `AISANDBOX_KCH_SERVICE` | 钥匙串服务名 | `aisandbox-secrets.v2` |
-| `AISANDBOX_ENV_SERVICE` | 允许写 launchd 环境与登记表的服务 | `aisandbox-secrets.v2` |
 | `AISANDBOX_KCH_KEYCHAIN` | 钥匙串库路径（export 链路透传用） | 未设（系统默认） |
 | `AISANDBOX_ALLOW_PAIRS` | 放行 `pairs` 内部接口 | 未设（拒绝） |
 | `AISANDBOX_LAUNCHCTL` | launchctl 路径（自测可替身） | `/bin/launchctl` |
@@ -216,8 +217,8 @@ GUI 另接受一组 `MGR_*` 调试开关（抓图、强制窗口尺寸、只挂�
 - 删除前先做 age 加密备份，备份成功才删。
 - 临时件 600，`trap` 清理；导出目录与镜像 `umask 077`。
 
-服务名说明：免弹修复默认落到 `aisandbox-secrets.v2`，与旧条目（`aisandbox-secrets`）互不覆盖；
-旧库用 `secretcli --service aisandbox-secrets ...` 仍可读写。
+服务名说明：唯一注入服务固定为 `aisandbox-secrets.v2`，与旧条目（`aisandbox-secrets`）互不覆盖；
+旧库用 `secretcli --service aisandbox-secrets ...` 仍可读写，但仅写库、不注入环境。
 
 残留窗口（已知）：`launchctl setenv` 只能经 argv 传值，同用户进程可读；这是 Apple 接口限制，见 `secret_store.sh` 头注释。
 

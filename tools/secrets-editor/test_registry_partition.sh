@@ -74,6 +74,13 @@ runcli() {
     AISANDBOX_LAUNCHCTL="$H/launchctl" AISANDBOX_EXPORT_DIR="$H/exports" PATH="$H/fbin:$PATH" \
     "$H/.local/bin/secretcli" "$@"
 }
+# 卡 6A：带一条额外环境变量调用（形如 VAR=value），用于证明已删除的变量不再影响行为
+runcli_var() {
+  _kv="$1"; shift
+  env "$_kv" HOME="$H" FAKE_DB="$H/db" FAKE_LOG="$H/store.log" LC_LOG="$H/lc.log" \
+    AISANDBOX_LAUNCHCTL="$H/launchctl" AISANDBOX_EXPORT_DIR="$H/exports" PATH="$H/fbin:$PATH" \
+    "$H/.local/bin/secretcli" "$@"
+}
 runinject() {
   HOME="$H" FAKE_DB="$H/db" FAKE_LOG="$H/store.log" AISANDBOX_LAUNCHCTL="$H/launchctl" \
     LC_LOG="$H/lc.log" TMPDIR="$H/tmp" PATH="$H/fbin:$PATH" /bin/sh "$INJECT" "$@"
@@ -229,6 +236,30 @@ check "12 模板 完整 plist" "$(has '</plist>' "$TPL")"
 
 # 13) RW-12 静态：add_secret.sh 含 ~/.config/aisandbox 候选
 check "13 add_secret 多候选" "$(has '.config/aisandbox/secretcli' "$HERE/add_secret.sh")"
+
+# 14) 卡 6A：注入服务写死，设置/改动 AISANDBOX_ENV_SERVICE 不再影响注入行为；
+#     legacy aisandbox-secrets 仅显式 --service 可达，只写库、不注入、不登记。
+setup envsvc
+printf 'v1' > "$H/v1"
+runcli_var AISANDBOX_ENV_SERVICE=aisandbox-memory set K1 --stdin-file "$H/v1"; RC=$?
+check "14 变量乱设 default set rc=0" "$(is "$RC" 0)"
+check "14 变量乱设 仍 setenv" "$(has '^setenv K1$' "$H/lc.log")"
+check "14 变量乱设 仍进默认分区" "$(has '^K1$' "$H/$REG_REL")"
+if [ -f "$H/$MEM_REG_REL" ]; then check "14 变量乱设 不建他分区" 1; else check "14 变量乱设 不建他分区" 0; fi
+: > "$H/lc.log"
+( export AISANDBOX_ENV_SERVICE=bogus; runinject > "$H/out" 2> "$H/err" ); IRC=$?
+check "14 变量乱设 注入器 rc=0" "$(is "$IRC" 0)"
+check "14 变量乱设 注入器仍注入 K1" "$(has '^setenv K1$' "$H/lc.log")"
+: > "$H/lc.log"
+printf 'legacy' > "$H/vlegacy"
+runcli_var AISANDBOX_ENV_SERVICE=aisandbox-secrets --service aisandbox-secrets set LEG --stdin-file "$H/vlegacy"; RC=$?
+check "14 legacy set rc=0" "$(is "$RC" 0)"
+check "14 legacy 只写库" "$(is "$(/usr/bin/wc -c < "$H/db/aisandbox-secrets/LEG" 2>/dev/null | /usr/bin/tr -d ' ')" 6)"
+check "14 legacy 不 setenv" "$(is "$(cnt '^setenv ' "$H/lc.log")" 0)"
+check "14 legacy 不登记" "$(hasnt '^LEG$' "$H/$REG_REL")"
+if [ -f "$H/.config/aisandbox/.injected_keys.aisandbox-secrets" ]; then check "14 legacy 不建分区" 1; else check "14 legacy 不建分区" 0; fi
+check "14 wrapper 不再引用变量" "$(hasnt 'AISANDBOX_ENV_SERVICE' "$WRAPPER")"
+check "14 README 不再列出变量" "$(hasnt 'AISANDBOX_ENV_SERVICE' "$HERE/../../README.md")"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
