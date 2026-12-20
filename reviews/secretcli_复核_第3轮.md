@@ -153,3 +153,126 @@ $ python3 -m py_compile tools/secrets-editor/memory_inject.py \
 
 - 未改任何仓库文件、未提交、未推送；仅 `git fetch` 到本地临时引用 `refs/review/r3card6`、`refs/review/r2base` 并 `git archive` 导出到沙箱 `/tmp` 复核（临时变异副本与导出树复核后已删除，临时引用已 `update-ref -d` 清理）。复核结束时工作区仅多出一件未跟踪的**报告预览副本** `reviews/secretcli_复核_第3轮.md`（与本文件同 sha256），未改动任何受版本控制的文件。
 - 未修改共享盘上任何既有文件；本文件为该目录下唯一新增件。
+
+---
+
+# 六、复验（返工提交 `507f4ab`）
+
+- 复验时间：2026-12-20（本席同一沙箱，非实施席）
+- 被复验：`507f4ab5eaddafd98667cd2dfe3107c7f6a48a15`（父 `345544fd3257f1450b64b6bbd2145b1a5563781d`，分支 `trae/agent-r3-card6`，提交时间 19:51:38，`rework-r3: 卡 6A 返工（F1 注入器钉死服务）`）
+- 改动面：3 文件 +26/−5（`README.md` 10、`inject_env.sh` 7、`test_registry_partition.sh` 14）
+- 取码：只读 `git fetch origin trae/agent-r3-card6` → `git archive` 导出 `507f4ab` 与 `345544f` 两棵树；未 push、未提交、未改受控文件
+- **复验三态：PASS 8 / FAIL 0 / UNVERIFIED 2**（UNVERIFIED＝实施席工作区、macOS 真机）→ **F1、F2 均关闭，无遗留 FAIL，无需再返工**
+
+## 6.1 判定总表
+
+| # | 复验单元 | 结论 | 关键读数 |
+|---|---|---|---|
+| 1 | F1：`inject_env.sh` 新增常量 `SERVICE`、L97 改为 `--service "$SERVICE" pairs` | **PASS** | `SERVICE="aisandbox-secrets.v2"` @`:30`（注释 `:28-29`）；`OUT=$("$STORE" --service "$SERVICE" pairs 2>"$SKIPLOG")` @`:97`；全文件 `SERVICE` 仅「2 注释＋1 赋值＋1 引用」，无二次赋值／无读环境变量 |
+| 2 | F1：第 15 组 6 项是否真实覆盖「异库变量下只注入/登记 `.v2` 键、不碰他库键」 | **PASS** | `test_registry_partition.sh:264-276`；6 项断言均落地（rc／`setenv V2KEY`／无 `setenv MEMONLY`／登记表含 `V2KEY`／不含 `MEMONLY`／静态常量） |
+| 3 | F1：复跑 registry 套件核对 67/0 | **PASS** | `PASS=67 FAIL=0`（345544f 时 61/0，净增 6） |
+| 4 | F1：变异复验（还原旧调用应 FAIL） | **PASS** | 变异 A（L97 还原 `"$STORE" pairs`）→ `PASS=63 FAIL=4`；变异 B（`SERVICE` 还原为 `${AISANDBOX_KCH_SERVICE:-…}`）→ `PASS=62 FAIL=5` |
+| 5 | F2：回执是否改为「远端已有该分支（截至 345544f）、主体 UNVERIFIED、507f4ab 是否同步 UNVERIFIED」 | **PASS（1 条观察）** | `rework/secretcli_r3.md`（4,606 B／19:51，sha `c97672c1…`）已含「F2 回执更正」段，措辞与要求一致 |
+| 6 | README:139-144、217 两处措辞与实现一致 | **PASS** | 139-140 双处写死＋「`AISANDBOX_KCH_SERVICE` 不改变登录注入目标库」；141-143 legacy／他服务口径；217 旧称「非默认注入服务」已改 |
+| 7 | 三套 52/0、67/0、12 OK | **PASS** | 见 6.4 原始读数 |
+| 8 | `sh -n`、`py_compile` | **PASS** | `tools/` 下 10 个 `.sh` 全 OK（BAD=0）；两 `.py` 编译通过 |
+| 9 | 工作区干净 | **UNVERIFIED** | 实施席 `/workspace/secretcli-d94tm246` 不可达；可证提交树 22 文件完整、无临时件入库 |
+| 10 | macOS 真机项仍 UNVERIFIED、未升 PASS | **PASS** | 回执未决项 1 仍列三项真机项，并新增「KCH 变量下只注入 `.v2`」一条待真机 |
+
+## 6.2 F1 实现与覆盖（PASS）
+
+```text
+$ grep -n "SERVICE" tools/env-inject/inject_env.sh
+14:#     登录注入的目标库不受 AISANDBOX_KCH_SERVICE 等变量影响；
+28:# r3 卡 6A：注入服务钉死为常量，不读 AISANDBOX_KCH_SERVICE 等环境变量；
+30:SERVICE="aisandbox-secrets.v2"
+97:OUT=$("$STORE" --service "$SERVICE" pairs 2>"$SKIPLOG")
+```
+
+- 调用链复核：`--service` 属前置全局选项（`secret_store.sh:111-126` 解析），`pairs` 子命令在 `:319-325` 分发到 `runbin pairs`，`runbin` 再以 `--service "$SVC"` 调后端 → 钉死后登录注入目标库恒为 `.v2`；注入器仍固定 `STATE="$HOME/.config/aisandbox/.injected_keys"`（`:25` 未动）。
+- 用**首轮发现 F1 的同一探针**复测（假后端＋假 `launchctl`＋临时 HOME；`.v2/K1=v1`、`aisandbox-memory/M1=memval`）：
+
+  ```text
+  $ HOME=… AISANDBOX_KCH_SERVICE=aisandbox-memory sh tools/env-inject/inject_env.sh
+  已注入 1 条（清单 1 行）
+  setenv 日志：setenv K1          # 首轮此处为 setenv M1
+  登记表：K1                      # 首轮此处为 M1
+  ```
+
+  与第 2 节 F1 的旧读数一一反证，旁路确已封闭。
+- 第 15 组用例（`:264-276`）在 `setup pinsvc` 的全新 HOME 上先种两库键、再以 `AISANDBOX_KCH_SERVICE=aisandbox-memory` 跑注入器，断言集合与 F1 要求逐条对应，不是「只跑 rc」的空壳。
+
+## 6.3 变异复验（PASS）
+
+```text
+变异 A：L97 还原为 OUT=$("$STORE" pairs 2>"$SKIPLOG")
+  FAIL 15 变量乱设 注入 .v2 键
+  FAIL 15 变量乱设 不注入他库键
+  FAIL 15 变量乱设 登记 .v2 键
+  FAIL 15 变量乱设 不登记他库键
+  PASS=63 FAIL=4
+
+变异 B：SERVICE="aisandbox-secrets.v2" → SERVICE="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
+  FAIL 15 变量乱设 注入 .v2 键
+  FAIL 15 变量乱设 不注入他库键
+  FAIL 15 变量乱设 登记 .v2 键
+  FAIL 15 变量乱设 不登记他库键
+  FAIL 15 注入器钉死服务常量
+  PASS=62 FAIL=5
+```
+
+结论：第 15 组的 4 项运行断言与 1 项静态断言在变异下均转 FAIL，鉴别力成立；仅「15 变量乱设 注入器 rc=0」在两种变异下仍 PASS（弱断言，属正常的健全性检查，不构成缺陷）。实施席回执所述「还原后 `PASS=63 FAIL=4`，失败项正是…」与本席独立复算**逐条一致**。
+
+## 6.4 三套与语法读数（PASS）
+
+```text
+$ sh tools/env-inject/selftest.sh
+PASS=52 FAIL=0
+$ sh tools/secrets-editor/test_registry_partition.sh
+PASS=67 FAIL=0
+$ python3 tools/secrets-editor/test_memory_inject.py
+Ran 12 tests in 1.402s
+OK
+$ sh -n tools/**/*.sh   → 10/10 OK，BAD=0
+$ python3 -m py_compile tools/secrets-editor/memory_inject.py tools/secrets-editor/test_memory_inject.py → OK
+```
+
+## 6.5 README 与实现对照（PASS）
+
+- `README:139-140`：「写死在 `secret_store.sh` 与 `inject_env.sh`，不读环境变量；设置或改动 `AISANDBOX_KCH_SERVICE` 等变量不会改变登录注入的目标库」——与 `inject_env.sh:30/97` 一致（首轮此句曾因 F1 不成立，现已成立）。
+- `README:141-143`：「只有它会 `setenv` 并登记…其他服务只写库＋回读」「legacy 不在默认注入链路内：需显式 `--service aisandbox-secrets`（或 `AISANDBOX_KCH_SERVICE` 覆盖）才可读写，同样只写库、不注入、不登记」——与 `secret_store.sh:186`／`:225` 及 `:38` 的 KCH 覆盖行为一致（首轮观察的「可达性表述偏窄」已修正）。
+- `README:217`：「除 `aisandbox-secrets.v2` 外的其他服务（如 `aisandbox-memory`）同样只入库、不碰环境」——旧称「非默认注入服务」已去除。
+- 变量表仍无 `AISANDBOX_ENV_SERVICE`（`grep -rn AISANDBOX_ENV_SERVICE` 仅命中测试件 6 处反证输入）。
+
+## 6.6 F2 回执（PASS，1 条观察）
+
+回执新段原文要点（`rework/secretcli_r3.md` L18-20）：「**F2 回执更正**：上轮写「未 push」与事实不符。复核事实为 `refs/heads/trae/agent-r3-card6 = 345544f` 已在远端；更正为「远端已有该分支（截至 `345544f`），推送主体 UNVERIFIED（平台自动同步或上层代推）；本轮未执行任何 push、未改远端/历史」。本轮新提交 `507f4ab` 是否已在远端同样 UNVERIFIED。」——与复验口径一致，F2 关闭。
+
+**观察（不计 FAIL，建议文字级闭合）**：本席 `git ls-remote` 实测远端 ref 已前进到 `507f4ab`：
+
+```text
+507f4ab5eaddafd98667cd2dfe3107c7f6a48a15  refs/heads/trae/agent-r3-card6
+```
+
+故「`507f4ab` 是否已在远端」可由 UNVERIFIED 直接写实为「已在远端」；而「本轮未执行任何 push」仍属主体不可判定（平台自动同步与本席首轮所得 40 个 `trae/agent-<hex16>` 登记样式并存，无法从沙箱侧取证推送主体）。此项与首轮 F2 同源，不重复计 FAIL。
+
+## 6.7 边界（复验）
+
+- 改动仅 3 文件（`M`），删除 0，文件数 22→22，`git diff --summary` 为空（无模式变更）；`secret_store.sh`／`SecretManager.swift`／`secretctl.swift`／`tools/vault-sync` 零改动；`AISANDBOX_ALLOW_PAIRS` 计数 3/1/3 不变 → P2／P3 条目（F-D-04／F-D-10／F-D-11／RW-27）仍未被触碰。
+- 实施席工作区「结束 `git status --short` 0 行」记 **UNVERIFIED**（跨沙箱不可达），与首轮一致；如需闭合，请实施席贴回 `git status --short`（期望 0 行）与 `git stash list`（期望空）。
+- macOS 真机 3＋1 项（默认 `set` 实际 setenv、legacy 只写库、KCH 变量下注入目标库仍为 `.v2`）保持 **UNVERIFIED**，本席未据 Linux 沙箱读数折成 PASS。
+
+## 6.8 复验结论
+
+| 项 | 首轮判定 | 复验判定 | 说明 |
+|---|---|---|---|
+| F1 单注入服务未封闭 | FAIL | **PASS（已修）** | 常量＋`--service` 钉死；同探针复测旧读数反转；变异 4／5 项转 FAIL |
+| F2 回执「未 push」不实 | FAIL | **PASS（已更正）** | 回执改为「远端已有、主体 UNVERIFIED」，并覆盖新提交同步状态 |
+| README 口径 | FAIL（F1 文档侧） | **PASS** | 139-144／217 已与实现一致，另两条措辞观察同步修掉 |
+| 三套测试／语法 | PASS | **PASS** | 52/0、67/0、12 OK；`sh -n` 10/10；`py_compile` OK |
+| 工作区干净 | UNVERIFIED | **UNVERIFIED** | 跨沙箱不可达，未变 |
+| macOS 真机 | UNVERIFIED | **UNVERIFIED** | 未升 PASS，符合口径 |
+
+**最终三态：PASS 8／FAIL 0／UNVERIFIED 2。F1、F2 关闭，无遗留 FAIL，不需再返工**；剩余 2 项 UNVERIFIED 只能由实施席（贴工作区读数）与 macOS 真机闭合，不得据本沙箱读数改写为 PASS。
+
+复验行为声明：本节仅追加复核结论；未改任何仓库文件、未提交、未推送，临时引用 `refs/review/r3card6b` 与 `/tmp` 导出树、变异副本在复核后已清理。
