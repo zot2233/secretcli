@@ -10,6 +10,8 @@
 #   - r2 RW-08：清单更新与 wrapper 的 reg_add/reg_del 共用同一把锁（.injected_keys.lock），
 #     注入器持锁「读-改-写」并在写回前重读登记表——并发 set 的新键不再被整表替换丢掉、
 #     也不会被失效清理 unsetenv；
+#   - r3 卡 6A：pairs 显式钉 `--service aisandbox-secrets.v2`（常量，不读环境变量），
+#     登录注入的目标库不受 AISANDBOX_KCH_SERVICE 等变量影响；
 #   - --dry-run：只读校验、不写环境不写清单，用于自测。
 # 退出码：0 全部注入；11 部分跳过或部分失败（stderr 有明细）；其他＝pairs 硬故障原样透出。
 # 纪律：不打印任何密钥值；不动钥匙串 ACL；不代点「始终允许」。
@@ -23,6 +25,9 @@ for _c in "$HOME/.local/bin/secretcli" "$HOME/.config/aisandbox/secretcli" \
 done
 if [ -z "$STORE" ]; then STORE=$(command -v secretcli 2>/dev/null || true); fi
 STATE="$HOME/.config/aisandbox/.injected_keys"
+# r3 卡 6A：注入服务钉死为常量，不读 AISANDBOX_KCH_SERVICE 等环境变量；
+# 否则登录注入会被环境变量带到别的库，把别的库键 setenv 并写进默认 .injected_keys。
+SERVICE="aisandbox-secrets.v2"
 LOCK="$STATE.lock"
 TAB=$(printf '\t')
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
@@ -89,7 +94,7 @@ trap '/bin/rm -f "$TMP" "$FAILFILE" "$SKIPFILE" "$SNAP" "$CUR" "$NEW" "$NEW.$$" 
 : > "$SKIPFILE"
 if [ -f "$STATE" ]; then /bin/cp "$STATE" "$SNAP" 2>/dev/null || : > "$SNAP"; else : > "$SNAP"; fi
 
-OUT=$("$STORE" pairs 2>"$SKIPLOG")
+OUT=$("$STORE" --service "$SERVICE" pairs 2>"$SKIPLOG")
 PRC=$?
 if [ "$PRC" -ne 0 ] && [ "$PRC" -ne 11 ]; then
   echo "密钥读取失败（pairs rc=${PRC}），本次注入中止（不覆盖已有环境）" >&2

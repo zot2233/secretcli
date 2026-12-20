@@ -136,10 +136,12 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.env-inject.plist.templat
 launchctl bootstrap gui/$UID "$HOME/Library/LaunchAgents/com.aisandbox.env-inject.plist"
 ```
 
-注入服务固定为单一值 `aisandbox-secrets.v2`（写死在 `secret_store.sh`，不读环境变量；设置或改动环境变量不影响注入行为）。
+注入服务固定为单一值 `aisandbox-secrets.v2`（写死在 `secret_store.sh` 与 `inject_env.sh`，不读环境变量；
+设置或改动 `AISANDBOX_KCH_SERVICE` 等变量不会改变登录注入的目标库）。
 只有它会 `launchctl setenv` 并登记到 `~/.config/aisandbox/.injected_keys`；`--service aisandbox-memory`
-等其他服务只写库＋回读，不碰环境。legacy 库 `aisandbox-secrets` 仅经显式 `--service aisandbox-secrets`
-可达，同样只写库、不注入、不登记。登记表按服务分区：其他服务各占 `.injected_keys.<服务名>`；`delete` 只清本分区内的名字。
+等其他服务只写库＋回读，不碰环境。legacy 库 `aisandbox-secrets` 不在默认注入链路内：需显式
+`--service aisandbox-secrets`（或 `AISANDBOX_KCH_SERVICE` 覆盖）才可读写，且同样只写库、不注入、不登记。
+登记表按服务分区：其他服务各占 `.injected_keys.<服务名>`；`delete` 只清本分区内的名字。
 登记表与注入器共用一把锁（`.injected_keys.lock`），注入器持锁「重读-清理-合并写回」，并发 `set` 的新键不会被丢。
 macOS 未随系统提供 `flock(1)`，脚本在 `flock` 缺失时退回同一锁文件的 `mkdir` 原子占位实现。
 
@@ -212,7 +214,7 @@ GUI 另接受一组 `MGR_*` 调试开关（抓图、强制窗口尺寸、只挂�
 - 写入后回读校验；回读失败如实返回非 0，不谎报成功。
 - 钥匙串条目创建时显式写入 ACL（信任本程序安装路径），配合固定自签身份，重编后不再逐条弹
   login 钥匙串密码；明文查看的认证门在 GUI 侧（`withValueAuth`，Touch ID／Apple Watch／登录密码）。
-- `*_MASTER` 主密码类只入库、不注入环境；非默认注入服务（如 `aisandbox-memory`）同样只入库、不碰环境。
+- `*_MASTER` 主密码类只入库、不注入环境；除 `aisandbox-secrets.v2` 外的其他服务（如 `aisandbox-memory`）同样只入库、不碰环境。
 - 注入失败不清空已有环境（全灭保护）；本轮读不到的键保留旧值。
 - 删除前先做 age 加密备份，备份成功才删。
 - 临时件 600，`trap` 清理；导出目录与镜像 `umask 077`。

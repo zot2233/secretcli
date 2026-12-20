@@ -261,6 +261,20 @@ if [ -f "$H/.config/aisandbox/.injected_keys.aisandbox-secrets" ]; then check "1
 check "14 wrapper 不再引用变量" "$(hasnt 'AISANDBOX_ENV_SERVICE' "$WRAPPER")"
 check "14 README 不再列出变量" "$(hasnt 'AISANDBOX_ENV_SERVICE' "$HERE/../../README.md")"
 
+# 15) F1 回归：登录注入器钉死 --service aisandbox-secrets.v2；
+#     AISANDBOX_KCH_SERVICE=aisandbox-memory 时不得注入该库键、不得写默认登记表。
+setup pinsvc
+mkdir -p "$H/db/aisandbox-secrets.v2" "$H/db/aisandbox-memory"
+printf 'v2' > "$H/db/aisandbox-secrets.v2/V2KEY"
+printf 'mem' > "$H/db/aisandbox-memory/MEMONLY"
+( export AISANDBOX_KCH_SERVICE=aisandbox-memory; runinject > "$H/out" 2> "$H/err" ); IRC=$?
+check "15 变量乱设 注入器 rc=0" "$(is "$IRC" 0)"
+check "15 变量乱设 注入 .v2 键" "$(has '^setenv V2KEY$' "$H/lc.log")"
+check "15 变量乱设 不注入他库键" "$(hasnt '^setenv MEMONLY$' "$H/lc.log")"
+check "15 变量乱设 登记 .v2 键" "$(has '^V2KEY$' "$H/$REG_REL")"
+check "15 变量乱设 不登记他库键" "$(hasnt '^MEMONLY$' "$H/$REG_REL")"
+check "15 注入器钉死服务常量" "$(has 'SERVICE="aisandbox-secrets.v2"' "$INJECT")"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
