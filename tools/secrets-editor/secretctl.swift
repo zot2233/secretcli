@@ -55,7 +55,9 @@ let USAGE = """
 """
 func printUsage() { print(USAGE) }
 
-var service = "aisandbox-secrets"
+// r2 RW-11：默认服务与 wrapper 口径对齐（旧值 aisandbox-secrets 为 legacy，需显式 --service 访问），
+// 避免「裸调后端＝legacy 旁路」。
+var service = "aisandbox-secrets.v2"
 var quiet = false
 var keychainPath: String? = nil
 var args = Array(CommandLine.arguments.dropFirst())

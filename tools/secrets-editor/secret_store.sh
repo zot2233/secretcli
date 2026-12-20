@@ -6,7 +6,8 @@
 #     残余窗口（2026-12-10 审查 R3 挂账）：set 后与登录注入的 launchctl setenv
 #     仍把值放进 argv（仅同用户可见）；Apple 无 stdin 形式的 setenv，
 #     彻底消除需专用编译注入器，未获设计前保留现行为。
-#   - 写入/删除带文件锁与 6 次重试，并发安全。
+#   - 写入/删除带文件锁与 6 次重试；注入登记表（.injected_keys）与登录注入器
+#     共用同一把锁（r2 修复 RW-08），登记表的读-改-写不再丢并发更新。
 #
 # 对外接口（白名单，未知子命令一律拒绝）：
 #   list | get KEY | set KEY [--stdin-file P] | delete KEY | exists KEY
@@ -14,11 +15,17 @@
 #   内部接口：pairs（一次输出全部明文，仅登录注入器可用；须 AISANDBOX_ALLOW_PAIRS=1）
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
 #
+# 服务口径（r2 修复 RW-07／RW-11）：
+#   - 只有默认注入服务（AISANDBOX_ENV_SERVICE，默认 aisandbox-secrets.v2）会 launchctl setenv
+#     并写入注入登记表；其他服务（如记忆镜像 aisandbox-memory）只写库＋回读，不碰环境；
+#   - 登记表按服务分区：默认服务＝~/.config/aisandbox/.injected_keys，
+#     其他服务＝~/.config/aisandbox/.injected_keys.<服务名>；delete 只清本分区内的名字。
+#
 # 退出码：
 #   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含换行 / 5 值为空
 #   6 钥匙串错误 / 7 删除失败或 lens 取值失败 / 8 已写入但回读失败
-#   9 写入后条目消失（跳过注入）/ 10 环境变量设置或清除失败 / 64 status|has 缺参
-#   11 pairs 部分条目被跳过（读取失败/空值/非 UTF-8；其余条目已输出，不视为成功）
+#   9 写入后条目消失（跳过注入）或找不到 export_secrets.sh / 10 环境变量设置或清除失败
+#   64 status|has 缺参 / 11 pairs 部分条目被跳过（读取失败/空值/非 UTF-8；其余条目已输出）
 #
 # 注入纪律（2026-12-13 P0 修复）：*_MASTER 类键只入库、不注入环境（本机无消费者，
 # 主密码不得出现在同用户任意进程可读的 launchd 环境里）。
@@ -28,21 +35,74 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN="$HERE/secretctl"
 # 2026-12-13 免弹迁移：条目已迁到 .v2（创建时写入稳定信任 ACL，重编不再逐条弹框）
 SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
-KC=""
+# 导出链路透传用（r2 RW-11）：未显式 --keychain 时允许由环境带入同一把库
+KC="${AISANDBOX_KCH_KEYCHAIN:-}"
 QUIET=0
-# 注入清单：只记本工具真正注入过的键名（P2-3：删除时只清清单内的名字，绝不碰公共变量）
-REG="$HOME/.config/aisandbox/.injected_keys"
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
+REG_DIR="$HOME/.config/aisandbox"
+# 默认注入服务：只有它写 launchd 环境与登记表（r2 RW-07：记忆镜像等服务不再污染环境）
+ENV_SVC="${AISANDBOX_ENV_SERVICE:-aisandbox-secrets.v2}"
+
+# 登记表锁（r2 RW-08）：与 inject_env.sh 共用同一把锁。
+# macOS 未随系统提供 flock(1)，故优先用 flock，缺失时退回 mkdir 原子占位（同一锁文件语义）。
+# AISANDBOX_LOCK_MODE=portable 可强制走可移植路径（供 Linux 回归用例覆盖）。
+LOCK_HELD=0
+lock_acquire() {
+  mkdir -p "$REG_DIR" 2>/dev/null || true
+  if [ "${AISANDBOX_LOCK_MODE:-auto}" != "portable" ] && command -v flock >/dev/null 2>&1; then
+    exec 9>>"$LOCK" || return 1
+    if flock -w 20 9 2>/dev/null; then LOCK_HELD=1; return 0; fi
+    exec 9>&-
+    return 1
+  fi
+  _n=0
+  while [ "$_n" -lt 200 ]; do
+    if mkdir "$LOCK.d" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK.d/pid" 2>/dev/null || true
+      LOCK_HELD=2
+      return 0
+    fi
+    _p=$(/bin/cat "$LOCK.d/pid" 2>/dev/null || true)
+    if [ -n "$_p" ] && ! kill -0 "$_p" 2>/dev/null; then
+      /bin/rm -rf "$LOCK.d" 2>/dev/null || true
+      continue
+    fi
+    _n=$((_n + 1))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 1
+}
+lock_release() {
+  case "${LOCK_HELD:-0}" in
+    1) flock -u 9 2>/dev/null || true; exec 9>&- ;;
+    2) /bin/rm -rf "$LOCK.d" 2>/dev/null || true ;;
+  esac
+  LOCK_HELD=0
+}
+
+# 注入清单：只记本工具真正注入过的键名（P2-3：删除时只清清单内的名字，绝不碰公共变量）
+# REG/LOCK 在解析 --service 之后按分区计算，函数取调用时的值。
 reg_has() { [ -f "$REG" ] && /usr/bin/grep -qxF "$1" "$REG" 2>/dev/null; }
 reg_add() {
   reg_has "$1" && return 0
-  printf '%s\n' "$1" >> "$REG"
+  if ! lock_acquire; then
+    echo "登记表加锁失败（20 秒超时：$LOCK），本次未登记：$1" >&2
+    return 0
+  fi
+  reg_has "$1" || printf '%s\n' "$1" >> "$REG"
   /bin/chmod 600 "$REG" 2>/dev/null || true
+  lock_release
 }
 reg_del() {
-  [ -f "$REG" ] || return 0
-  /usr/bin/awk -v k="$1" '$0 != k' "$REG" > "$REG.$$" && /bin/mv -f "$REG.$$" "$REG"
-  /bin/chmod 600 "$REG" 2>/dev/null || true
+  if ! lock_acquire; then
+    echo "登记表加锁失败（20 秒超时：$LOCK），未从清单移除：$1" >&2
+    return 0
+  fi
+  if [ -f "$REG" ]; then
+    /usr/bin/awk -v k="$1" '$0 != k' "$REG" > "$REG.$$" && /bin/mv -f "$REG.$$" "$REG"
+    /bin/chmod 600 "$REG" 2>/dev/null || true
+  fi
+  lock_release
 }
 
 [ -x "$BIN" ] || { echo "缺少 secretctl（未编译或路径不对）：$BIN" >&2; exit 9; }
@@ -75,6 +135,15 @@ for _a in "$@"; do
       exit 2 ;;
   esac
 done
+
+# 登记表分区（r2 RW-07）：默认注入服务沿用原文件名，其他服务各占一份，delete 只清本分区。
+SVC_TAG=$(printf '%s' "$SVC" | /usr/bin/tr -c 'A-Za-z0-9._-' '_')
+if [ "$SVC" = "$ENV_SVC" ]; then
+  REG="$REG_DIR/.injected_keys"
+else
+  REG="$REG_DIR/.injected_keys.$SVC_TAG"
+fi
+LOCK="$REG_DIR/.injected_keys.lock"
 
 # 统一调用后端：全局选项在此拼装，调用方无需重复
 runbin() {
@@ -111,6 +180,8 @@ case "$CMD" in
     case "$KEY" in
       *_MASTER*) exit 0 ;;
     esac
+    # 3.5) r2 RW-07：只有默认注入服务写环境与登记表；记忆镜像等其他服务只写库＋回读
+    [ "$SVC" = "$ENV_SVC" ] || exit 0
     # 4) 并发删除复查：条目已消失则跳过注入，避免把已删密钥写回环境
     if ! runbin exists "$KEY" >/dev/null 2>&1; then
       echo "写入后条目已消失（并发删除），跳过环境注入" >&2
@@ -136,7 +207,7 @@ case "$CMD" in
     set -e
     if [ "$DRC" -eq 7 ]; then
       # 条目本就不存在。P2-3：只清本工具注入清单里的名字；公共变量（系统/别家设置）一律不碰。
-      if reg_has "$KEY"; then
+      if [ "$SVC" = "$ENV_SVC" ] && reg_has "$KEY"; then
         if "$LC" unsetenv "$KEY" 2>/dev/null; then
           reg_del "$KEY"
           echo "条目本就不存在，已清除本工具注入的环境残留" >&2
@@ -148,12 +219,20 @@ case "$CMD" in
       exit 7
     fi
     [ "$DRC" -eq 0 ] || exit "$DRC"
-    # 环境变量清除失败如实报 rc=10（旧值残留到重启；重启后登录注入会重建）
-    if "$LC" unsetenv "$KEY" 2>/dev/null; then
-      reg_del "$KEY"
+    # r2 RW-07：与 rc=7 分支对称——只有登记表命中才 unsetenv，避免误清同名公共变量。
+    if [ "$SVC" != "$ENV_SVC" ]; then
+      exit 0
+    fi
+    if reg_has "$KEY"; then
+      # 环境变量清除失败如实报 rc=10（旧值残留到重启；重启后登录注入会重建）
+      if "$LC" unsetenv "$KEY" 2>/dev/null; then
+        reg_del "$KEY"
+      else
+        echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
+        exit 10
+      fi
     else
-      echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
-      exit 10
+      echo "条目不在本工具注入清单内，未改动环境变量：$KEY" >&2
     fi
     ;;
 
@@ -217,7 +296,22 @@ EOF
   export)
     # 参数一律拒绝：`secretcli export --help` 曾误触发真备份（2026-12-13 修）
     [ $# -eq 0 ] || { echo "usage: secretcli export（不接受参数）" >&2; exit 2; }
-    exec /bin/sh "$HERE/export_secrets.sh"
+    # r2 RW-12：多布局回落——同目录 / ~/.local/bin / ~/.config/aisandbox 依次找导出脚本；
+    # 找不到时明确非 0（rc=9），不再由 /bin/sh 报「cannot open」折成 rc=2。
+    EXPORT_SH=""
+    for _c in "$HERE/export_secrets.sh" "$HOME/.local/bin/export_secrets.sh" \
+              "$HOME/.config/aisandbox/export_secrets.sh"; do
+      if [ -f "$_c" ]; then EXPORT_SH="$_c"; break; fi
+    done
+    [ -n "$EXPORT_SH" ] || {
+      echo "找不到 export_secrets.sh（已查同目录、~/.local/bin、~/.config/aisandbox）" >&2
+      exit 9
+    }
+    # r2 RW-11：service／keychain 全链路透传——备份库必须是被操作的那个库
+    AISANDBOX_KCH_SERVICE="$SVC"
+    export AISANDBOX_KCH_SERVICE
+    if [ -n "$KC" ]; then AISANDBOX_KCH_KEYCHAIN="$KC"; export AISANDBOX_KCH_KEYCHAIN; fi
+    exec /bin/sh "$EXPORT_SH"
     ;;
 
   pairs)

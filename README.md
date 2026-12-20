@@ -54,7 +54,7 @@ install -m 755 secret_store.sh    "$HOME/.local/bin/secretcli"
 install -m 755 export_secrets.sh  "$HOME/.local/bin/export_secrets.sh"
 ```
 
-`secretcli` 依赖同目录下的 `secretctl` 与 `export_secrets.sh`（`export` 子命令转调后者），三者必须装在同一处，否则 `secretcli export` 会以 127 失败。
+`secretcli` 依赖同目录下的 `secretctl` 与 `export_secrets.sh`（`export` 子命令转调后者）。三者装在同一处最省事；分开装也能用——`export_secrets.sh`／`inject_env.sh`／`add_secret.sh` 会按同目录、`~/.local/bin`、`~/.config/aisandbox`、`PATH` 的候选顺序回落，全都找不到时 `export` 明确以 rc=9 失败（不再折成 2）。
 
 ### 3. GUI（可选）
 
@@ -127,6 +127,33 @@ sh tools/env-inject/inject_env.sh
 
 `pairs` 是内部接口（一次输出全部明文），只允许注入器调用；`inject_env.sh` 在内部自设 `AISANDBOX_ALLOW_PAIRS=1`，直接调用 `secretcli pairs` 才会被拒。退出码 0 全部注入，11 部分跳过或部分失败，其他为后端硬故障。
 
+登录注入的 launchd 模板是 `tools/vault-sync/com.aisandbox.env-inject.plist.template`（`RunAtLoad`，日志落 `~/.config/aisandbox/env-inject.{log,err}`），安装方式同下行同步模板：
+
+```sh
+install -m 755 tools/env-inject/inject_env.sh "$HOME/.config/aisandbox/inject_env.sh"
+sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.env-inject.plist.template \
+  > "$HOME/Library/LaunchAgents/com.aisandbox.env-inject.plist"
+launchctl bootstrap gui/$UID "$HOME/Library/LaunchAgents/com.aisandbox.env-inject.plist"
+```
+
+注入登记表按服务分区：默认注入服务（`AISANDBOX_ENV_SERVICE`，默认 `aisandbox-secrets.v2`）用
+`~/.config/aisandbox/.injected_keys`，其他服务各占 `.injected_keys.<服务名>`；`delete` 只清本分区内的名字。
+只有默认注入服务会 `launchctl setenv` 并登记，`--service aisandbox-memory` 这类服务只写库＋回读，不碰环境。
+登记表与注入器共用一把锁（`.injected_keys.lock`），注入器持锁「重读-清理-合并写回」，并发 `set` 的新键不会被丢。
+macOS 未随系统提供 `flock(1)`，脚本在 `flock` 缺失时退回同一锁文件的 `mkdir` 原子占位实现。
+
+### 记忆总册注入
+
+`memory_inject.py status|apply|purge` 把记忆总册里的 `ERRTAG` 条目镜像到独立服务 `aisandbox-memory`
+（值以 base64 单行存放，`secretctl --service aisandbox-memory get <ID> | base64 -d` 还原）：
+
+- ERRTAG ID 的 `.`／`-` 归一化为 `_`；归一化后撞键＝显式冲突（rc=3，stderr 报两条 ID），不静默覆盖；
+  超过 64 字节的 ID 改「前缀＋短哈希」，映射一律写 stderr；
+- `apply` 以正文摘要比对，正文改动即覆盖并计 `UPDATED`；
+- `list` 故障不会被折成「0 条已注入」，`status`／`apply`／`purge` 一律非 0；
+- `purge` 默认先跑 `secretcli --service aisandbox-memory export` 备份，备份失败不删任何条目；
+  实删数输出 `PURGED=<n>`，有删除失败 rc≠0；`--no-backup` 显式跳过备份。
+
 ### 单向下行同步
 
 `sync_vault.sh` 把 KDBX 主库复制到本地镜像：主库未变则跳过；iCloud 占位文件先 `brctl download` 并轮询；复制后重算 sha256 比对，不一致即失败；本地镜像被改过则以主库覆盖。
@@ -147,11 +174,25 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.vault-sync.plist.templat
 
 日备份用同样方式处理 `com.aisandbox.env-export.plist.template`。若把 `AISANDBOX_VAULT_SRC` 指向别处，模板里的 `WatchPaths` 要同步改；`StartInterval` 300 秒仍会兜底轮询。
 
+## 回归测试
+
+三套 harness 全部用假后端＋假 launchctl＋临时 HOME，不碰真实钥匙串／launchd：
+
+```sh
+sh   tools/env-inject/selftest.sh              # 注入器：逐条容错／全灭保护／并发合并
+sh   tools/secrets-editor/test_registry_partition.sh
+     # 登记表分区、共用锁与丢更新、delete 对称、export service 透传、多布局回落、plist 模板
+python3 tools/secrets-editor/test_memory_inject.py
+     # ERRTAG 冲突与映射、摘要比对 UPDATED、list 故障非 0、purge 备份与计数
+```
+
 ## 环境变量
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
 | `AISANDBOX_KCH_SERVICE` | 钥匙串服务名 | `aisandbox-secrets.v2` |
+| `AISANDBOX_ENV_SERVICE` | 允许写 launchd 环境与登记表的服务 | `aisandbox-secrets.v2` |
+| `AISANDBOX_KCH_KEYCHAIN` | 钥匙串库路径（export 链路透传用） | 未设（系统默认） |
 | `AISANDBOX_ALLOW_PAIRS` | 放行 `pairs` 内部接口 | 未设（拒绝） |
 | `AISANDBOX_LAUNCHCTL` | launchctl 路径（自测可替身） | `/bin/launchctl` |
 | `AISANDBOX_EXPORT_DIR` | 加密导出目录 | `~/.config/aisandbox/exports` |
@@ -170,7 +211,7 @@ GUI 另接受一组 `MGR_*` 调试开关（抓图、强制窗口尺寸、只挂�
 - 写入后回读校验；回读失败如实返回非 0，不谎报成功。
 - 钥匙串条目创建时显式写入 ACL（信任本程序安装路径），配合固定自签身份，重编后不再逐条弹
   login 钥匙串密码；明文查看的认证门在 GUI 侧（`withValueAuth`，Touch ID／Apple Watch／登录密码）。
-- `*_MASTER` 主密码类只入库、不注入环境。
+- `*_MASTER` 主密码类只入库、不注入环境；非默认注入服务（如 `aisandbox-memory`）同样只入库、不碰环境。
 - 注入失败不清空已有环境（全灭保护）；本轮读不到的键保留旧值。
 - 删除前先做 age 加密备份，备份成功才删。
 - 临时件 600，`trap` 清理；导出目录与镜像 `umask 077`。

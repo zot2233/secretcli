@@ -13,9 +13,16 @@
 #
 # 用法：sh ~/.config/aisandbox/add_secret.sh
 set -eu
-STORE="$HOME/.local/bin/secretcli"
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# r2 RW-12：多布局回落——~/.local/bin → ~/.config/aisandbox → 同目录 wrapper → PATH
+STORE=""
+for _c in "$HOME/.local/bin/secretcli" "$HOME/.config/aisandbox/secretcli" \
+          "$HERE/secret_store.sh"; do
+  if [ -x "$_c" ]; then STORE="$_c"; break; fi
+done
+if [ -z "$STORE" ]; then STORE=$(command -v secretcli 2>/dev/null || true); fi
 
-[ -x "$STORE" ] || { echo "缺少 secretcli：$STORE" >&2; exit 9; }
+[ -n "$STORE" ] && [ -x "$STORE" ] || { echo "缺少 secretcli（已查 ~/.local/bin、~/.config/aisandbox、同目录、PATH）" >&2; exit 9; }
 [ -t 0 ] || { echo "需要交互终端（stdin 不是终端时拒绝，避免空读刷屏）" >&2; exit 2; }
 
 valid_name() {

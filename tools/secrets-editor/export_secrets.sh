@@ -11,6 +11,9 @@
 #   非法历史键名跳过（不再让整批备份中止）；逐键错误带后端诊断；
 #   启动清理 1 小时前的明文临时件残留（SIGKILL 遗留）。
 #
+# r2 修复：service／keychain 由 wrapper 透传（AISANDBOX_KCH_SERVICE／AISANDBOX_KCH_KEYCHAIN），
+#   备份库＝被操作库；入口多候选回落（同目录 → ~/.local/bin → ~/.config/aisandbox → PATH）。
+#
 # 还原（一行）：
 #   age -d -i ~/.config/aisandbox/age.key -o ~/restore.env "~/.config/aisandbox/exports/backup-YYYYMMDD.env.age" && chmod 600 ~/restore.env
 #
@@ -19,13 +22,29 @@
 # 用法：secretcli export（不接受参数）
 set -eu
 umask 077
-STORE="$HOME/.local/bin/secretcli"
+# r2 RW-12：多布局回落——同目录 wrapper → ~/.local/bin → ~/.config/aisandbox → PATH。
+# 安装到任一处都能跑（不再硬编码单一路径）。
+STORE=""
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for _c in "$HERE/secret_store.sh" \
+          "$HOME/.local/bin/secretcli" "$HOME/.config/aisandbox/secretcli"; do
+  if [ -x "$_c" ]; then STORE="$_c"; break; fi
+done
+if [ -z "$STORE" ]; then STORE=$(command -v secretcli 2>/dev/null || true); fi
 OUTDIR="${AISANDBOX_EXPORT_DIR:-$HOME/.config/aisandbox/exports}"
 AGEKEY="$HOME/.config/aisandbox/age.key"
 AGEPUB="$HOME/.config/aisandbox/age.pub"
 KEEP=30
+# r2 RW-11：备份库必须是被操作的库——service／keychain 由 wrapper 透传进来
+SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
+KC="${AISANDBOX_KCH_KEYCHAIN:-}"
 
-[ -x "$STORE" ] || { echo "缺少 secretcli" >&2; exit 9; }
+[ -n "$STORE" ] && [ -x "$STORE" ] || { echo "缺少 secretcli（已查同目录、~/.local/bin、~/.config/aisandbox、PATH）" >&2; exit 9; }
+runstore() {
+  if [ -n "$KC" ]; then "$STORE" --service "$SVC" --keychain "$KC" "$@"
+  else "$STORE" --service "$SVC" "$@"; fi
+}
+
 AGE=$(command -v age 2>/dev/null || true)
 [ -n "$AGE" ] || AGE=/opt/homebrew/bin/age
 [ -x "$AGE" ] || { echo "缺少 age。安装：brew install age" >&2; exit 9; }
@@ -52,7 +71,7 @@ FAIL=0
 
 # 先独立列举并判 rc：列举故障不得伪装成"没有条目"
 set +e
-KEYS=$("$STORE" list)
+KEYS=$(runstore list)
 LRC=$?
 set -e
 [ "$LRC" -eq 0 ] || { echo "列举失败（rc=${LRC}），未导出" >&2; exit 6; }
@@ -65,7 +84,7 @@ while IFS= read -r k; do
   case "$k" in
     *[!A-Za-z0-9_]*) echo "跳过非法键名（无法按名读取）：$k" >&2; continue ;;
   esac
-  if v=$("$STORE" get "$k" 2>"$GERR"); then
+  if v=$(runstore get "$k" 2>"$GERR"); then
     esc=$(printf '%s' "$v" | sed "s/'/'\\\\''/g")
     printf '%s=%s\n' "$k" "'$esc'" >> "$PLAIN"
     COUNT=$((COUNT+1))
@@ -110,5 +129,6 @@ fi
 SIZE=$(stat -f%z "$OUT")
 HAS_MASTER="否"
 grep -q '^KDBX_MASTER=' "$PLAIN" 2>/dev/null && HAS_MASTER="是"
-printf '已导出 %s 条到：%s（%s 字节，600；含 KDBX_MASTER：%s）\n' "$COUNT" "$OUT" "$SIZE" "$HAS_MASTER"
+printf '已导出 %s 条到：%s（%s 字节，600；来源服务：%s；含 KDBX_MASTER：%s）\n' \
+  "$COUNT" "$OUT" "$SIZE" "$SVC" "$HAS_MASTER"
 echo "还原：age -d -i $AGEKEY -o ~/restore.env \"$OUT\" && chmod 600 ~/restore.env"

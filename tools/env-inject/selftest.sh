@@ -187,6 +187,27 @@ check "11 失效值 rc=11" "$(is "$RC" 11)"
 check "11 失效值 已清环境" "$(has "unsetenv K6" "$H/lc.log")"
 check "11 失效值 移出清单" "$(hasnt "K6" "$H/$STATE_REL")"
 
+# 12) r2 RW-08 回归：注入窗口内新增的登记项不得被整表替换丢掉，也不得被失效清理 unsetenv
+prep race <<'F'
+#!/bin/sh
+sleep 2
+printf 'K1\tv1\n'
+exit 0
+F
+printf 'K1\nOLD\n' > "$H/$STATE_REL"
+( HOME="$H" AISANDBOX_LAUNCHCTL="$H/launchctl" LC_LOG="$H/lc.log" TMPDIR="$H/tmp" \
+    /bin/sh "$INJECT" >"$H/out" 2>"$H/err" ) &
+IPID=$!
+sleep 1
+printf 'K9\n' >> "$H/$STATE_REL"
+wait "$IPID"
+RC=$?
+check "12 并发窗口 rc=0" "$(is "$RC" 0)"
+check "12 并发窗口 保留 K9" "$(has "K9" "$H/$STATE_REL")"
+check "12 并发窗口 未撤 K9" "$(is "$(cnt '^unsetenv K9$' "$H/lc.log")" 0)"
+check "12 并发窗口 清 OLD" "$(has "unsetenv OLD" "$H/lc.log")"
+check "12 并发窗口 OLD 移出清单" "$(hasnt "OLD" "$H/$STATE_REL")"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
