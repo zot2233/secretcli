@@ -1433,15 +1433,21 @@ final class VM: ObservableObject {
         // v2.75.1 验收用：程序化解锁（等同 authenticate() 成功分支：unlock → refresh）
         notifyTokens.append(nc.addObserver(forName: Notification.Name("com.aisandbox.secretmgr.acceptanceUnlock"),
                                            object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.sessionEpoch += 1
-            self.valueAuthOK = true
-            self.locked = false
-            self.refresh()
+            // F-07（2026-12-22）：闭包体包 Task{@MainActor}——queue:.main 保证运行期在主线程，
+            // 显式隔离标注消除 Swift 并发警告（严格并发模式下为错误）。
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionEpoch += 1
+                self.valueAuthOK = true
+                self.locked = false
+                self.refresh()
+            }
         })
         notifyTokens.append(nc.addObserver(forName: NSWindow.didResignKeyNotification,
                                            object: nil, queue: .main) { [weak self] _ in
-            self?.hideAllRevealed()
+            Task { @MainActor [weak self] in
+                self?.hideAllRevealed()
+            }
         })
         notifyTokens.append(nc.addObserver(forName: NSApplication.willTerminateNotification,
                                            object: nil, queue: nil) { _ in
@@ -1449,19 +1455,26 @@ final class VM: ObservableObject {
         })
         notifyTokens.append(nc.addObserver(forName: .mgrClipboardAutoCleared,
                                            object: nil, queue: .main) { [weak self] _ in
-            self?.showToast("复制的密钥值已自动移出剪贴板（30 秒到期）")
+            Task { @MainActor [weak self] in
+                self?.showToast("复制的密钥值已自动移出剪贴板（30 秒到期）")
+            }
         })
         notifyTokens.append(nc.addObserver(forName: .mgrAcceptanceSelect,
                                            object: nil, queue: .main) { [weak self] note in
-            guard let self = self, let k = note.object as? String else { return }
-            self.detailKey = k
+            guard let k = note.object as? String else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.detailKey = k
+            }
         })
         // v2.1：菜单栏快捷添加成功 → 窗口若在则同步刷新（窗口没开时这条通知无人接，无副作用）
         notifyTokens.append(nc.addObserver(forName: .mgrStoreChanged,
                                            object: nil, queue: .main) { [weak self] _ in
-            guard let self = self else { return }
-            guard !self.busy else { return }
-            self.refresh()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard !self.busy else { return }
+                self.refresh()
+            }
         })
     }
 
@@ -1915,7 +1928,7 @@ final class VM: ObservableObject {
     func requestUnlock() {
         // v2.75.1：只认 2 秒内真实 mouseDown 过的手势；程序化/合成激活一律不认
         let since = CFAbsoluteTimeGetCurrent() - UserGesture.lastMouseDownAt
-        // v2.75.2 诊断：把触发来源记清楚（类型/窗口号/坐标/是否本窗/是否前台），一次运行即可定位
+        // 诊断（v2.75.1 后追加）：把触发来源记清楚（类型/窗口号/坐标/是否本窗/是否前台），一次运行即可定位
         if let ev = NSApp.currentEvent {
             let sameWin = (ev.window != nil && ev.window === NSApp.keyWindow)
             Boot.log("requestUnlock event=\(ev.type.rawValue) win=\(ev.window?.windowNumber ?? -1) loc=\(Int(ev.locationInWindow.x)),\(Int(ev.locationInWindow.y)) sameWin=\(sameWin) active=\(NSApp.isActive) since=\(String(format: "%.2f", since))")
@@ -4429,7 +4442,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // v2.75.1 验收通道：MGR_UNLOCK_DELAY=<秒> 时在 N 秒后程序化解锁（跳过系统认证），
-        // 专供连拍核对「解锁瞬间」；默认不设，放映行为仍是点击解锁＋系统认证。
+        // 并经 acceptanceUnlock 处理器同时置 valueAuthOK=true（值可见门一并放行）——
+        // 专供连拍核对「解锁瞬间」的本机验收环境，运行期不可远程触发；默认不设，放映行为仍是点击解锁＋系统认证。
         if let d = ProcessInfo.processInfo.environment["MGR_UNLOCK_DELAY"], let sec = Double(d), sec > 0 {
             Boot.log("unlockDelay scheduled \(sec)s")
             DispatchQueue.main.asyncAfter(deadline: .now() + sec) {

@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 
 APP="密钥管家.app"
 BIN_NAME="SecretManager"
-DEPLOY_TARGET="arm64-apple-macos27.0"   # v20 使用 macOS 26 liquid glass / toolbar API
+DEPLOY_TARGET="arm64-apple-macos27.0"   # macOS 27 liquid glass / toolbar API（F-09 2026-12-22 对齐：LSMinimumSystemVersion 同为 27.0）
 SDK_PATH=$(xcrun --show-sdk-path)
 
 # 1) 编译（固定 target + sdk，让编译器按最低系统版本把关）

@@ -1,8 +1,10 @@
 #!/bin/sh
 # aisandbox 密钥注入器（2026-12-13 P1-6 逐条容错版）
 # 只调 secretcli pairs（本脚本自设 AISANDBOX_ALLOW_PAIRS=1 门禁）。登录时把全部密钥注入 launchd 环境：
-#   - 逐条容错：pairs rc=11 表示「部分条目被跳过（读取失败/空值/非 UTF-8）」——已读到的条目照常注入，
+#   - 逐条容错：pairs rc=11 表示「部分条目被跳过（读取失败/空值/非 UTF-8/含 NUL）」——已读到的条目照常注入，
 #     跳过的键名汇总到 stderr 并回 11，绝不把跳过当成功；
+#   - 多行值（2026-12-20 与在役协议对齐）：pairs 把含换行/回车的值输出成 KEY<TAB>b64:<base64>，本脚本
+#     还原成原字节再注入；其余值仍是 KEY<TAB>VALUE，行为不变；
 #   - pairs 硬故障（钥匙串列举/锁故障等）整轮中止，不覆盖已有环境；
 #   - 一条都没注入成功时中止且不清洗已有环境（防止「登录后一把密钥都不在」）；
 #   - 单条 setenv 失败计数并回 11；注入清单 .injected_keys（600，只存键名）供删除时限定范围；
@@ -21,6 +23,7 @@ STATE="$REG_DIR/.injected_keys.$(_sha12 "$SVC_STATE:")"
 LEGACY_STATE="$REG_DIR/.injected_keys"
 LOCKDIR="$REG_DIR/.injected_keys.lock.d"
 TAB=$(printf '\t')
+SOH=$(printf '\001')   # 哨兵字节：接在还原结果尾部，护住 $() 会吞掉的结尾换行
 LC="${AISANDBOX_LAUNCHCTL:-/bin/launchctl}"
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
@@ -29,7 +32,8 @@ DRY=0
 AISANDBOX_ALLOW_PAIRS=1
 export AISANDBOX_ALLOW_PAIRS
 
-# pairs 的 stderr 只含键名与 OSStatus（SKIPREAD/SKIPEMPTY/SKIPUTF8/SKIPNL/SKIPINVALID 行），不含值
+# pairs 的 stderr 只含键名与 OSStatus（SKIPREAD/SKIPEMPTY/SKIPUTF8/SKIPNUL/SKIPNL/SKIPINVALID 行），不含值
+# （SKIPNUL＝2026-12-20 在役协议的含 NUL 类别；SKIPNL 为旧版多行拒发类别，保留识别以兼容旧二进制）
 SKIPLOG="${TMPDIR:-/tmp}/aisandbox-pairs.$$"
 ( umask 077; : > "$SKIPLOG" ) || { echo "无法创建临时文件：$SKIPLOG" >&2; exit 1; }
 
@@ -76,9 +80,9 @@ if [ "$PRC" -ne 0 ] && [ "$PRC" -ne 11 ]; then
   exit "$PRC"
 fi
 
-SKIPN=$(/usr/bin/awk -F"$TAB" '$1=="SKIPREAD"||$1=="SKIPEMPTY"||$1=="SKIPUTF8"||$1=="SKIPNL"||$1=="SKIPINVALID"{n++} END{print n+0}' "$SKIPLOG" 2>/dev/null || echo 0)
+SKIPN=$(/usr/bin/awk -F"$TAB" '$1=="SKIPREAD"||$1=="SKIPEMPTY"||$1=="SKIPUTF8"||$1=="SKIPNUL"||$1=="SKIPNL"||$1=="SKIPINVALID"{n++} END{print n+0}' "$SKIPLOG" 2>/dev/null || echo 0)
 SKIPR=$(/usr/bin/awk -F"$TAB" '$1=="SKIPREAD"{n++} END{print n+0}' "$SKIPLOG" 2>/dev/null || echo 0)
-SKIPPED=$(/usr/bin/awk -F"$TAB" '$1=="SKIPREAD"||$1=="SKIPEMPTY"||$1=="SKIPUTF8"||$1=="SKIPNL"||$1=="SKIPINVALID"{printf "%s ", $2}' "$SKIPLOG" 2>/dev/null || true)
+SKIPPED=$(/usr/bin/awk -F"$TAB" '$1=="SKIPREAD"||$1=="SKIPEMPTY"||$1=="SKIPUTF8"||$1=="SKIPNUL"||$1=="SKIPNL"||$1=="SKIPINVALID"{printf "%s ", $2}' "$SKIPLOG" 2>/dev/null || true)
 # B-1（增量复审）：只豁免「本轮读不到」的 SKIPREAD——它的旧值仍然有效；
 # SKIPEMPTY/SKIPUTF8/SKIPNL 表示值已失效（清空/二进制/多行），必须 fail-closed 清出环境。
 /usr/bin/awk -F"$TAB" '$1=="SKIPREAD"{print $2}' "$SKIPLOG" > "$SKIPFILE" 2>/dev/null || true
@@ -107,6 +111,24 @@ while IFS= read -r line; do
     *_MASTER*) echo "跳过主密码类键（不注入环境）：$key" >&2; SKIPM=$((SKIPM + 1)); continue ;;
   esac
   [ -n "$val" ] || continue
+  # 2026-12-20 多行值：pairs 把含换行/回车的值包成 b64:<base64>，这里还原成原字节再注入。
+  # 还原结果尾部接哨兵，护住 $() 会吞掉的结尾换行（PEM 等多行凭据的结尾换行属于内容）；解码失败按 setenv 失败记账。
+  case "$val" in
+    b64:*)
+      dec=$(printf '%s' "${val#b64:}" | /usr/bin/base64 -D 2>/dev/null && printf '%s' "$SOH")
+      DRC=$?
+      if [ "$DRC" -ne 0 ]; then
+        echo "b64 还原失败：$key" >&2
+        printf '%s\n' "$key" >> "$FAILFILE"
+        continue
+      fi
+      val=${dec%"$SOH"}
+      if [ -z "$val" ]; then
+        echo "b64 还原后为空值，未注入：$key" >&2
+        printf '%s\n' "$key" >> "$FAILFILE"
+        continue
+      fi ;;
+  esac
   if [ "$DRY" -eq 1 ]; then INJ=$((INJ + 1)); continue; fi
   if "$LC" setenv "$key" "$val"; then
     printf '%s\n' "$key" >> "$TMP"

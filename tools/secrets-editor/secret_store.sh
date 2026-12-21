@@ -96,8 +96,10 @@ reg_del() {
     if is_default_scope; then _reg_del_from "$LEGACY_REG" "$1"; fi
     unlock_reg
   else
-    _reg_del_from "$REG" "$1"
-    if is_default_scope; then _reg_del_from "$LEGACY_REG" "$1"; fi
+    # P3-a（2026-12-22 主审修订）：锁失败时跳过删除只告警——降级走 _reg_del_from 的
+    # awk>tmp&&mv 整表重写会吃掉并发 reg_add 降级追加（>>）的登记行，ghost 环境变量
+    # 将永不清除。残留登记由下次登录注入器的失效清理兜底（键不在库即被 unsetenv 并移出清单）。
+    echo "无法取得登记锁，本次跳过登记删除：$1（残留由登录注入器失效清理兜底）" >&2
   fi
 }
 

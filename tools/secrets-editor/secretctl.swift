@@ -364,7 +364,8 @@ case "pairs":
     // 供注入器使用：KEY<TAB>VALUE，跳过空值/非 UTF-8；跳过条数汇总到 stderr（C-34）
     // P1-6（2026-12-13）：逐条容错——单条读取失败（含钥匙串 ACL 拒读，OSStatus -128）
     // 不再整轮 die(6)，只跳过该条并记账；其余条目正常输出，最终以 rc=11 报「部分跳过」。
-    var emptySkip = 0, utf8Skip = 0, readFail = 0, lineSkip = 0, invalidSkip = 0
+    // 2026-12-20 多行值：含 LF/CR 的值发 KEY<TAB>b64:<base64>；含 NUL 的值拒发（SKIPNUL）。
+    var emptySkip = 0, utf8Skip = 0, readFail = 0, nulSkip = 0, invalidSkip = 0
     // F13：--exclude-master 让「默认不输出主密码类」落在后端这一层；跳过不计入 rc，
     // 以免改变注入器现有的 rc=11 语义（注入器自己也过滤，两者互不依赖）。
     let excludeMaster = rest.contains("--exclude-master")
@@ -385,21 +386,25 @@ case "pairs":
             continue
         }
         guard !d.isEmpty else { emptySkip += 1; errLine("SKIPEMPTY\t\(k)"); continue }
-        // X-04（2026-12-13 推送前审查）：pairs 是「KEY<TAB>VALUE」按行协议，值里含 LF/CR/NUL
-        // 会把一条记录拆成多行，消费方（注入器）会把续行当新键名并可能回显片段。这里在源头拒发：
-        // 只记键名与类别，值一律不出现在 stdout/stderr。
-        guard !d.contains(0x0A), !d.contains(0x0D), !d.contains(0x00) else {
-            lineSkip += 1
-            errLine("SKIPNL\t\(k)")
+        // 行协议保护（X-04 2026-12-13；2026-12-20 与在役协议对齐）：NUL 无法还原进环境变量，
+        // 源头拒发（SKIPNUL，只记键名，值不出现在 stdout/stderr）；含 LF/CR 的多行值改发
+        // KEY<TAB>b64:<base64>（PEM 类凭据照常注入，消费方 inject_env.sh 负责解码还原）。
+        if d.contains(0x00) {
+            nulSkip += 1
+            errLine("SKIPNUL\t\(k)")
+            continue
+        }
+        if d.contains(0x0A) || d.contains(0x0D) {
+            out("\(k)\tb64:\(d.base64EncodedString())")
             continue
         }
         guard let s = String(data: d, encoding: .utf8) else { utf8Skip += 1; errLine("SKIPUTF8\t\(k)"); continue }
         out("\(k)\t\(s)")
     }
-    let skipped = emptySkip + utf8Skip + readFail + lineSkip + invalidSkip
+    let skipped = emptySkip + utf8Skip + readFail + nulSkip + invalidSkip
     if masterSkip > 0 { errLine("已按 --exclude-master 跳过主密码类键 \(masterSkip) 条") }
     if skipped > 0 {
-        errLine("pairs 跳过 \(skipped) 条（读取失败 \(readFail)／空值 \(emptySkip)／非 UTF-8 \(utf8Skip)／多行 \(lineSkip)／键名非法 \(invalidSkip)），其余条目已输出")
+        errLine("pairs 跳过 \(skipped) 条（读取失败 \(readFail)／空值 \(emptySkip)／非 UTF-8 \(utf8Skip)／含 NUL \(nulSkip)／键名非法 \(invalidSkip)），其余条目已输出")
         exit(11)
     }
 
@@ -418,10 +423,8 @@ case "set":
     }
     // 只剥一个协议尾 LF（协议信封），不吞值的真实尾换行
     if data.last == 0x0A { data.removeLast() }
-    if data.contains(0x0A) { die("值不能包含换行", 3) }
-    // B-2（增量复审）：CR 在行协议里等同换行，pairs 会 SKIPNL——不允许「写得进、永不注入」。
-    if data.contains(0x0D) { die("值不能包含回车", 3) }
-    // C-23：NUL 在 shell 变量与 pairs 解析路径都会丢字节，直接拒绝
+    // 2026-12-20 多行值：LF/CR 属合法内容（PEM 类凭据），pairs 以 b64 包装注入，不再拒收；
+    // C-23：NUL 经 pairs SKIPNUL 拒发，注入链路传不了——写入侧仍直接拒绝
     if data.contains(0x00) { die("值不能包含 NUL 字节", 3) }
     if data.isEmpty { die("值不能为空", 5) }
     writeData(k, data)

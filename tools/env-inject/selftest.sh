@@ -34,10 +34,13 @@ LC
 }
 run() {
   HOME="$H" AISANDBOX_LAUNCHCTL="$H/launchctl" LC_LOG="$H/lc.log" TMPDIR="$H/tmp" \
+    EXISTS_KEYS="${EXISTS_KEYS:-}" \
     /bin/sh "$INJECT" "$@" >"$H/out" 2>"$H/err"
   RC=$?
 }
-STATE_REL=".config/aisandbox/.injected_keys"
+# S-3 分区清单：与 inject_env.sh 同一规则现算（默认服务 aisandbox-secrets.v2、空 keychain），
+# 不再指向 legacy 单列文件——inject_env.sh 会把 legacy 迁并入分区并删除旧件。
+STATE_REL=".config/aisandbox/.injected_keys.$(printf '%s' 'aisandbox-secrets.v2:' | shasum -a 256 | awk '{print substr($1,1,12)}')"
 
 # 1) 全成功：3 条注入，rc=0
 prep full <<'F'
@@ -186,6 +189,66 @@ run
 check "11 失效值 rc=11" "$(is "$RC" 11)"
 check "11 失效值 已清环境" "$(has "unsetenv K6" "$H/lc.log")"
 check "11 失效值 移出清单" "$(hasnt "K6" "$H/$STATE_REL")"
+check "11 失效值 分区清单存在" "$(is "$(cnt . "$H/$STATE_REL")" 1)"
+
+# 12) S-3 迁移回归：legacy 单列清单并入分区后删除，旧键仍在库（exists 假 store 放行）则保留登记
+prep migrate <<'F'
+#!/bin/sh
+if [ "$1" = "--quiet" ] && [ "$2" = "exists" ]; then
+  case " $EXISTS_KEYS " in *" $3 "*) exit 0 ;; *) exit 1 ;; esac
+fi
+printf 'K1\tv1\n'
+exit 0
+F
+printf 'OLD1\n' > "$H/.config/aisandbox/.injected_keys"
+printf 'OLD2\n' > "$H/$STATE_REL"
+EXISTS_KEYS="OLD1 OLD2" run
+check "12 迁移 rc=0" "$(is "$RC" 0)"
+check "12 迁移 legacy 已删" "$(is "$( [ -f "$H/.config/aisandbox/.injected_keys" ] && echo 1 || echo 0)" 0)"
+check "12 迁移 分区含 K1" "$(has "K1" "$H/$STATE_REL")"
+check "12 迁移 分区含 OLD1" "$(has "OLD1" "$H/$STATE_REL")"
+check "12 迁移 分区含 OLD2" "$(has "OLD2" "$H/$STATE_REL")"
+check "12 迁移 清单=3" "$(is "$(cnt . "$H/$STATE_REL")" 3)"
+check "12 迁移 不误清环境" "$(is "$(cnt '^unsetenv ' "$H/lc.log")" 0)"
+
+# 13) D-10 b64 往返：pairs 发 b64:<base64> 的多行值，注入器解码还原后 setenv 收到原始两行字节
+# （本用例专用 launchctl stub：额外记录 $3 值字段，验证还原后的字节）
+prep b64 <<'F'
+#!/bin/sh
+printf 'K1\tb64:bGluZTEKbGluZTI=\n'
+exit 0
+F
+cat > "$H/launchctl" <<'LC'
+#!/bin/sh
+if [ "$1" = "setenv" ]; then
+  printf '%s %s %s' "$1" "$2" "$3" >> "$LC_LOG"; echo >> "$LC_LOG"
+  exit 0
+fi
+printf '%s %s' "$1" "$2" >> "$LC_LOG"; echo >> "$LC_LOG"
+exit 0
+LC
+chmod +x "$H/launchctl"
+run
+check "13 b64 rc=0" "$(is "$RC" 0)"
+check "13 b64 setenv K1" "$(has "setenv K1" "$H/lc.log")"
+check "13 b64 还原首行" "$(has "^setenv K1 line1$" "$H/lc.log")"
+check "13 b64 还原次行完整" "$(has "^line2$" "$H/lc.log")"
+check "13 b64 清单=1" "$(is "$(cnt . "$H/$STATE_REL")" 1)"
+
+# 14) D-10 SKIPNUL：含 NUL 值在 pairs 侧拒发，注入器按跳过计数、fail-closed 清失效旧值
+prep nul <<'F'
+#!/bin/sh
+printf 'K4\tv4\n'
+printf 'SKIPNUL\tK6\n' >&2
+echo "pairs 跳过 1 条（读取失败 0／空值 0／非 UTF-8 0／含 NUL 1／键名非法 0），其余条目已输出" >&2
+exit 11
+F
+printf 'K4\nK6\n' > "$H/$STATE_REL"
+run
+check "14 SKIPNUL rc=11" "$(is "$RC" 11)"
+check "14 SKIPNUL 计入跳过" "$(has "K6" "$H/err")"
+check "14 SKIPNUL 清失效旧值" "$(has "unsetenv K6" "$H/lc.log")"
+check "14 SKIPNUL K4 保留" "$(has "setenv K4" "$H/lc.log")"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"

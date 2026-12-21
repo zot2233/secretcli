@@ -173,6 +173,8 @@ sed "s|__HOME__|$HOME|g" tools/vault-sync/com.aisandbox.vault-sync.plist.templat
 
 日备份用同样方式处理 `com.aisandbox.env-export.plist.template`。若把 `AISANDBOX_VAULT_SRC` 指向别处，模板里的 `WatchPaths` 要同步改；`StartInterval` 300 秒仍会兜底轮询。
 
+登录注入器的 launchd 模板同目录可取（`com.aisandbox.env-inject.plist.template`，2026-12-22 补版本化）：先把 `tools/env-inject/inject_env.sh` 放到 `~/.config/aisandbox/`，再以同样 `sed` 方式安装到 `~/Library/LaunchAgents/` 并 `launchctl bootstrap gui/$(id -u)` 装载（RunAtLoad，下次登录自动注入）。
+
 ## 环境变量
 
 | 变量 | 作用 | 默认 |
