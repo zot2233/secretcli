@@ -163,7 +163,7 @@ def content_digest(b64text):
 
 def set_value(k, text, td):
     p = os.path.join(td, k + ".txt")
-    # secretctl set 拒收含换行的值（rc=3）→ 逐条 base64 成单行存放，
+    # memory 镜像统一 base64 成单行存放（正文可含 LF/CR；secretctl set 仅拒 NUL，rc=3），
     # 还原：secretctl --service aisandbox-memory get <ID> | base64 -d
     with open(p, "w", encoding="utf-8") as f:
         f.write(base64.b64encode(text.encode("utf-8")).decode("ascii"))
