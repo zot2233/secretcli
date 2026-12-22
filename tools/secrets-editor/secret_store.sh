@@ -1,6 +1,9 @@
 #!/bin/sh
 # 密钥仓统一读写层（2026-12-01 建；2026-12-13 全审修复）
-# 实现：转调同目录 secretctl（Swift + Security.framework），值以 UTF-8 Data 直存：
+# 实现：转调同目录 secretctl（Swift + Security.framework），值以 UTF-8 Data 直存；
+#   存储层约定（CR 2026-12-23）：原始值含 LF/CR、或原文以 b64: 开头时，本层先编码为
+#   b64:<base64(原始字节)> 再入库；get/lens/set 回读恰好解一层。存储中的 b64: 前缀只表示
+#   该层编码，pairs 原样透出，inject_env.sh 只解一层，禁止 pairs 二次包装。
 #   - 不再经 /usr/bin/security，非 ASCII 值不会被读成十六进制；
 #   - 密钥读写不经进程参数（get 走 stdout、set 走 stdin/600 临时件，ps 不可见）；
 #     残余窗口（2026-12-10 审查 R3 挂账）：set 后与登录注入的 launchctl setenv
@@ -9,13 +12,13 @@
 #   - 写入/删除带文件锁与 6 次重试，并发安全。
 #
 # 对外接口（白名单，未知子命令一律拒绝）：
-#   list | get KEY | set KEY [--stdin-file P] [--no-inject] | delete KEY [--no-backup] [--no-inject] | exists KEY
+#   list | get KEY [--raw] | set KEY [--stdin-file P] [--no-inject] | delete KEY [--no-backup] [--no-inject] | exists KEY
 #   | status KEY | has KEY | lens | export
 #   内部接口：pairs（一次输出全部明文，仅登录注入器可用；须 AISANDBOX_ALLOW_PAIRS=1）
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
 #
 # 退出码：
-#   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含 NUL（LF/CR 合法；pairs 以 b64: 包装）/ 5 值为空
+#   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含 NUL（LF/CR 合法；存储层以 b64: 编码）/ 5 值为空（含仅换行）
 #   6 钥匙串错误（含 set 后无法确认条目状态）/ 7 删除失败或 lens 取值失败
 #   8 已写入但回读失败／删除前备份失败（条目未删）
 #   9 写入后条目消失（跳过注入）/ 10 环境变量设置或清除失败 / 64 status|has 缺参
@@ -41,7 +44,11 @@ QUIET=0
 # get 协议在值后恰好追加 1 个 LF；SOH 哨兵防止命令替换吞掉值自己的尾换行（CR 2026-12-23）
 NL='
 '
+CR=$(printf '\r')
 SOH=$(printf '\001')
+SET_TMP=""
+cleanup_set_tmp() { [ -n "$SET_TMP" ] && /bin/rm -f "$SET_TMP" 2>/dev/null || true; }
+trap 'cleanup_set_tmp' EXIT
 # 注入清单（2026-12-19 S-3）：按「服务:钥匙串」sha256 前 12 位分区，各服务互不覆盖；
 # 默认服务同时兼容读取旧版全局单列文件 .injected_keys（迁移由 inject_env.sh 落盘时完成）。
 REG_DIR="$HOME/.config/aisandbox"
@@ -152,43 +159,151 @@ runbin() {
   fi
 }
 
+# 存储层 b64 严格解码：canonical base64 -> 原字节到 DECODED（SOH 护住尾换行）。
+decode_b64_strict() {
+  _db_payload=$1
+  case "$_db_payload" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=]*) return 1 ;;
+  esac
+  _db_tmp=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/aisandbox-store-b64.XXXXXX") || return 1
+  if ! printf "%s" "$_db_payload" | /usr/bin/base64 -D > "$_db_tmp" 2>/dev/null; then
+    /bin/rm -f "$_db_tmp"; return 1
+  fi
+  _db_rt=$(/usr/bin/base64 < "$_db_tmp" 2>/dev/null | /usr/bin/tr -d "\012")
+  if [ "$_db_rt" != "$_db_payload" ]; then
+    /bin/rm -f "$_db_tmp"; return 1
+  fi
+  if /usr/bin/od -An -tx1 -v "$_db_tmp" 2>/dev/null | /usr/bin/grep -qw "00"; then
+    /bin/rm -f "$_db_tmp"; return 1
+  fi
+  DECODED=$( { /bin/cat "$_db_tmp"; _db_crc=$?; printf "%s" "$SOH"; exit "$_db_crc"; } )
+  _db_rc=$?
+  /bin/rm -f "$_db_tmp"
+  [ "$_db_rc" -eq 0 ] || return 1
+  DECODED=${DECODED%"$SOH"}
+  return 0
+}
+
+# 取存储原值并恰好还原存储层 b64 编码到 VAL。
+fetch_value() {
+  VAL=""
+  VAL=$(runbin get "$1"; _fv_rc=$?; printf "%s" "$SOH"; exit "$_fv_rc")
+  VRC=$?
+  [ "$VRC" -eq 0 ] || { VAL=""; return "$VRC"; }
+  VAL=${VAL%"$SOH"}
+  VAL=${VAL%"$NL"}
+  case "$VAL" in
+    b64:*)
+      if decode_b64_strict "${VAL#b64:}"; then
+        VAL=$DECODED
+      else
+        VAL=""
+        echo "值还原失败（存储的 b64 数据不合法）：$1" >&2
+        return 6
+      fi ;;
+  esac
+  return 0
+}
+
 case "$CMD" in
-  list|get|exists|version|--version)
+  list|exists|version|--version)
     runbin "$CMD" "$@"
     ;;
+
+  get)
+    KEY="${1:-}"
+    [ -n "$KEY" ] || { echo "usage: secretcli get KEY [--raw]" >&2; exit 2; }
+    RAW=0
+    case "${2:-}" in
+      "") [ $# -eq 1 ] || { echo "usage: secretcli get KEY [--raw]" >&2; exit 2; } ;;
+      --raw) [ $# -eq 2 ] || { echo "usage: secretcli get KEY [--raw]" >&2; exit 2; }; RAW=1 ;;
+      *) echo "未知选项：$2（用法：secretcli get KEY [--raw]）" >&2; exit 2 ;;
+    esac
+    set +e
+    fetch_value "$KEY"
+    GRC=$?
+    set -e
+    [ "$GRC" -eq 0 ] || exit "$GRC"
+    if [ "$RAW" -eq 1 ]; then printf "%s" "$VAL"; else printf "%s\n" "$VAL"; fi
+    ;;
+
+
 
   set)
     KEY="${1:-}"
     [ -n "$KEY" ] || { echo "usage: secretcli set KEY [--stdin-file P] [--no-inject]" >&2; exit 2; }
-    # --no-inject（2026-12-17 D-1）：只写库 + 回读校验，不写 launchd 环境、不记注入清单。
-    # 供 memory 镜像等派生态使用。该尾部参数会随 runbin 转发给裸 secretctl，
-    # 而 secretctl.swift set 只取 rest.first 与 --stdin-file、忽略其余参数，两种布局都成立。
+    shift
     NOINJ=0
-    for _a in "$@"; do if [ "$_a" = "--no-inject" ]; then NOINJ=1; fi; done
-    # 1) 写库（值经 stdin / 600 临时件，不进 argv）
+    INFILE=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --stdin-file)
+          [ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "--stdin-file 缺少参数" >&2; exit 2; }
+          INFILE=$2; shift 2 ;;
+        --no-inject) NOINJ=1; shift ;;
+        *) echo "未知选项：$1（用法：secretcli set KEY [--stdin-file P] [--no-inject]）" >&2; exit 2 ;;
+      esac
+    done
+    # 1) 输入落 600 临时件（--stdin-file 用调用方文件）
+    IN=""
+    if [ -n "$INFILE" ]; then
+      [ -f "$INFILE" ] || { echo "输入文件不存在：$INFILE" >&2; exit 4; }
+      IN=$INFILE
+    else
+      SET_TMP=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/aisandbox-set.XXXXXX") || { echo "无法创建临时文件" >&2; exit 6; }
+      IN=$SET_TMP
+      /bin/cat > "$IN"
+    fi
+    # 2) NUL 检测按输入原字节（shell 变量装不下 NUL）
+    NULN=$(/usr/bin/tr -d -c "\000" < "$IN" | /usr/bin/wc -c | /usr/bin/tr -d " ")
+    [ "$NULN" -eq 0 ] || { echo "值不能包含 NUL 字节" >&2; exit 3; }
+    # 3) 尾换行口径（W-667）：末尾 1 个 LF/CR/CRLF 先试剥；剥后内部已无 LF/CR 才按剥后值保存
+    #    （单行），剥后仍有 LF/CR 则多行值原样保存（保留尾部换行）。
     set +e
-    runbin set "$@"
+    VAL=$(/bin/cat "$IN" && printf "%s" "$SOH")
+    set -e
+    case "$VAL" in *"$SOH") VAL=${VAL%"$SOH"} ;; *) echo "读取输入失败：$IN" >&2; exit 6 ;; esac
+    _p=$VAL
+    case "$_p" in *"$NL") _p=${_p%"$NL"} ;; esac
+    case "$_p" in *"$CR") _p=${_p%"$CR"} ;; esac
+    case "$_p" in
+      *"$NL"*|*"$CR"*) ;;
+      *) VAL=$_p ;;
+    esac
+    case "$VAL" in
+      *[!$NL$CR]*) ;;
+      *) echo "值不能为空" >&2; exit 5 ;;
+    esac
+    # 4) 存储层编码：含 LF/CR 或原文本身以 b64: 开头 -> 单行 b64:<base64(raw)>；
+    #    存储中的 b64: 只表示已编码值，pairs 原样透出，注入器只解一层。
+    case "$VAL" in
+      *"$NL"*|*"$CR"*|b64:*)
+        _enc=$(printf "%s" "$VAL" | /usr/bin/base64 | /usr/bin/tr -d "\012")
+        [ -n "$_enc" ] || { echo "值编码失败" >&2; exit 6; }
+        VAL="b64:${_enc}" ;;
+    esac
+    # 5) 写库（值经 stdin 喂给后端，不进 argv）
+    set +e
+    printf "%s" "$VAL" | runbin set "$KEY"
     WRC=$?
     set -e
     [ "$WRC" -eq 0 ] || exit "$WRC"
-    # 2) 回读校验（同一 --keychain）：失败＝已写入但回读失败，专用 rc=8，不再谎报写入失败
-    # 哨兵法：get 在值后恰好追加 1 个协议 LF；SOH 阻止 $() 吞掉值自己的尾换行，
-    # 随后只剥哨兵与那 1 个协议 LF（CR 2026-12-23：多行值往返不得丢尾字节）。
+    # 6) 回读校验并解存储层编码（同一 --keychain）
     set +e
-    VAL=$(runbin get "$KEY"; _grc=$?; printf '%s' "$SOH"; exit "$_grc")
+    fetch_value "$KEY"
     GRC=$?
     set -e
-    VAL=${VAL%"$SOH"}
-    VAL=${VAL%"$NL"}
-    [ "$GRC" -eq 0 ] || { echo "已写入钥匙串，但回读失败（rc=${GRC}），未注入环境" >&2; exit 8; }
-    # 3) 主密码类不注入环境（P0：KDBX_MASTER 等 *_MASTER 无消费者，禁暴露）
+    if [ "$GRC" -ne 0 ]; then
+      echo "已写入钥匙串，但回读失败（rc=${GRC}），未注入环境" >&2
+      exit 8
+    fi
+    # 7) 主密码类不注入环境（P0：KDBX_MASTER 等 *_MASTER 无消费者，禁暴露）
     case "$KEY" in
       *_MASTER*) exit 0 ;;
     esac
-    # 3b) --no-inject：写入 + 回读校验已完成，不触环境即返回（D-1：memory 镜像不写环境变量）
+    # 8) --no-inject：写入 + 回读校验已完成，不触环境即返回（D-1）
     if [ "$NOINJ" -eq 1 ]; then exit 0; fi
-    # 4) 并发删除复查（2026-12-16 R-2：显式取 rc，三态不再合并）
-    #    1＝确认不存在（真·并发删除）⇒ rc=9；6/其它＝无法确认状态 ⇒ rc=6，文案不得断言「并发删除」
+    # 9) 并发删除复查（2026-12-16 R-2：三态不再合并）
     set +e
     runbin exists "$KEY" >/dev/null 2>&1
     ERC=$?
@@ -200,8 +315,7 @@ case "$CMD" in
       echo "无法确认条目状态（exists rc=${ERC}），未注入环境；请用 secretcli status 复核" >&2
       exit 6
     fi
-    # 5) 注入当前环境；失败如实报 rc=10（R3 残余窗口：值经 argv，见头注释）
-    #    P3-2：rc 必须在命令后立即取，写在 if ! 里面恒为 0
+    # 10) 注入当前环境；失败如实报 rc=10（R3 残余窗口：值经 argv，见头注释）
     if "$LC" setenv "$KEY" "$VAL"; then
       reg_add "$KEY"
     else
@@ -210,6 +324,7 @@ case "$CMD" in
       exit 10
     fi
     ;;
+
 
   delete|unset)
     KEY="${1:-}"
@@ -321,13 +436,11 @@ case "$CMD" in
       [ -n "$k" ] || continue
       case "$k" in *[!A-Za-z0-9_]*) INVALID=$((INVALID+1)); continue ;; esac
       set +e
-      raw=$(runbin get "$k" 2>/dev/null; _grc=$?; printf '%s' "$SOH"; exit "$_grc")
+      fetch_value "$k" 2>/dev/null
       GRC=$?
       set -e
-      raw=${raw%"$SOH"}
-      raw=${raw%"$NL"}
       if [ "$GRC" -eq 0 ]; then
-        n=$(printf '%s' "$raw" | wc -c | tr -d ' ')
+        n=$(printf '%s' "$VAL" | wc -c | tr -d ' ')
         printf '%s\t%s\n' "$k" "$n"
       else
         LFAIL=$((LFAIL+1))

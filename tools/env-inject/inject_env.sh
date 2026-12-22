@@ -3,8 +3,9 @@
 # 只调 secretcli pairs（本脚本自设 AISANDBOX_ALLOW_PAIRS=1 门禁）。登录时把全部密钥注入 launchd 环境：
 #   - 逐条容错：pairs rc=11 表示「部分条目被跳过（读取失败/空值/非 UTF-8/含 NUL）」——已读到的条目照常注入，
 #     跳过的键名汇总到 stderr 并回 11，绝不把跳过当成功；
-#   - 多行值与 b64: 前缀（CR 2026-12-23）：pairs 把含 LF/CR 或原文以 b64: 开头的值统一输出成
-#     KEY<TAB>b64:<base64>；本脚本严格校验 canonical base64 后还原成原字节，非法载荷 fail-closed；其余值仍是 KEY<TAB>VALUE，行为不变；
+#   - 存储层 b64 与多行值（CR 2026-12-23）：secret_store.sh 把原始含 LF/CR 或原文以 b64: 开头的值
+#     编码为 b64:<base64(raw)> 入库；pairs 原样透出该行（仅直接存储值含 LF/CR 时追加 b64: 包装）。
+#     本脚本严格校验 canonical base64 并只解一层，非法/含 NUL 载荷 fail-closed；其余值仍是 KEY<TAB>VALUE；
 #   - pairs 硬故障（钥匙串列举/锁故障等）整轮中止，不覆盖已有环境；
 #   - 一条都没注入成功时中止且不清洗已有环境（防止「登录后一把密钥都不在」）；
 #   - 单条 setenv 失败计数并回 11；注入清单 .injected_keys（600，只存键名）供删除时限定范围；
@@ -113,7 +114,7 @@ while IFS= read -r line; do
     *_MASTER*) echo "跳过主密码类键（不注入环境）：$key" >&2; SKIPM=$((SKIPM + 1)); continue ;;
   esac
   [ -n "$val" ] || continue
-  # 2026-12-20 多行值：pairs 把含换行/回车的值包成 b64:<base64>，这里还原成原字节再注入。
+  # 2026-12-20 多行值 / 存储层 b64：pairs 输出的 b64:<base64> 是唯一编码层，这里严格解恰好一层还原原字节。
   # 还原结果尾部接哨兵，护住 $() 会吞掉的结尾换行（PEM 等多行凭据的结尾换行属于内容）；解码失败按 setenv 失败记账。
   case "$val" in
     b64:*)

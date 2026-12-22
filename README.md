@@ -123,7 +123,7 @@ sh build_secretmgr.sh
 
 ```sh
 secretcli list                 # 列出键名
-secretcli get KEY              # 取值（stdout）
+secretcli get KEY [--raw]      # 取值（stdout；--raw 直出原字节）
 secretcli set KEY              # 从 stdin 写入；成功后回读校验并注入当前环境
 secretcli set KEY --stdin-file P
 secretcli delete KEY           # 先 age 加密备份，成功才删；再清本工具注入的环境变量
@@ -136,7 +136,7 @@ secretcli export               # age 公钥加密备份到导出目录
 
 全局选项 `--service S` / `--keychain P` / `--quiet` 必须写在子命令之前。
 
-`secretcli set` 接受含 LF/CR 的多行值；stdin 协议信封只剥 1 个尾 LF，其余尾换行逐字节保留。退出码 3 只表示值含 NUL（空值为 5），不再表示含换行。
+`secretcli set` 接受含 LF/CR 的原始值；末尾 1 个 LF/CR/CRLF 先按输入换行试剥，剥后仍含 LF/CR（多行值）则原样逐字节保存。`secret_store.sh` 把含 LF/CR 或原文以 `b64:` 开头的原始值统一编码为 `b64:<base64(原文)>` 入库；`get`/`lens`/`set` 回读恰好解一层，`get KEY --raw` 直出原字节，默认 `get` 追加 1 个 LF。退出码 3 只表示值含 NUL（仅换行/空值为 5）。
 
 没有 `age` 时 `secretcli delete` 会在备份步骤停下（rc=8，条目未删）。检测一行：
 
@@ -153,7 +153,7 @@ sh tools/env-inject/inject_env.sh --dry-run   # 只读校验
 sh tools/env-inject/inject_env.sh
 ```
 
-`pairs` 是内部接口（一次输出全部明文），只允许注入器调用；`inject_env.sh` 在内部自设 `AISANDBOX_ALLOW_PAIRS=1`，直接调用 `secretcli pairs` 才会被拒。`pairs` 对含 LF/CR 或原文以 `b64:` 开头的值统一输出 `KEY<TAB>b64:<base64>`（避免普通 `b64:` 前缀被当编码标记）；注入器严格校验 canonical base64，非法载荷 fail-closed。退出码 0 全部注入，11 部分跳过或部分失败，其他为后端硬故障。
+`pairs` 是内部接口（一次输出全部明文），只允许注入器调用；`inject_env.sh` 在内部自设 `AISANDBOX_ALLOW_PAIRS=1`，直接调用 `secretcli pairs` 才会被拒。存储层已编码的 `b64:` 行由 `pairs` 原样透出（不再二次包装），仅直接存储值含 LF/CR 时追加 `b64:<base64>` 传输包装；注入器严格校验 canonical base64 并只解一层，非法载荷 fail-closed。退出码 0 全部注入，11 部分跳过或部分失败，其他为后端硬故障。
 
 ### 单向下行同步
 

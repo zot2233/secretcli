@@ -5,6 +5,7 @@
 真实 launchd 环境、真实 age 私钥或任何真实密钥值。
 运行：python3 tools/secrets-editor/selftest.py
 """
+import base64
 import hashlib
 import os
 import pathlib
@@ -29,7 +30,7 @@ def check(name, cond, detail=""):
 
 
 FAKE_SECRETCTL = r'''#!/usr/bin/env python3
-import os, pathlib, sys
+import base64, os, pathlib, sys
 args = sys.argv[1:]
 service = "aisandbox-secrets"
 i = 0
@@ -53,6 +54,30 @@ db.mkdir(parents=True, exist_ok=True)
 def kp(k):
     return db / k
 
+if cmd == "pairs":
+    skipped = 0
+    for p in sorted(db.iterdir(), key=lambda x: x.name):
+        if not p.is_file():
+            continue
+        k = p.name
+        if not k or len(k.encode()) > 64 or any(not (c.isascii() and (c.isalnum() or c == "_")) for c in k):
+            sys.stderr.write("SKIPINVALID\t" + k + "\n"); skipped += 1; continue
+        d = p.read_bytes()
+        if not d:
+            sys.stderr.write("SKIPEMPTY\t" + k + "\n"); skipped += 1; continue
+        if b"\x00" in d:
+            sys.stderr.write("SKIPNUL\t" + k + "\n"); skipped += 1; continue
+        if b"\n" in d or b"\r" in d:
+            sys.stdout.write(k + "\tb64:" + base64.b64encode(d).decode("ascii") + "\n"); continue
+        try:
+            s = d.decode("utf-8")
+        except UnicodeDecodeError:
+            sys.stderr.write("SKIPUTF8\t" + k + "\n"); skipped += 1; continue
+        sys.stdout.write(k + "\t" + s + "\n")
+    if skipped:
+        sys.stderr.write("pairs skip=%d\n" % skipped)
+        sys.exit(11)
+    sys.exit(0)
 if cmd == "list":
     names = sorted(p.name for p in db.iterdir() if p.is_file())
     if names:
@@ -102,7 +127,11 @@ sys.exit(2)
 
 FAKE_LAUNCHCTL = r'''#!/bin/sh
 printf '%s %s\n' "$1" "$2" >> "$LC_LOG"
-if [ "$1" = setenv ]; then printf '%s' "$3" > "$LC_VAL"; fi
+if [ "$1" = setenv ]; then
+  if [ -n "${FAKE_LAUNCHCTL_FAIL:-}" ] && [ "$2" = "$FAKE_LAUNCHCTL_FAIL" ]; then exit 1; fi
+  printf '%s' "$3" > "$LC_VAL"
+  if [ -n "${LC_VAL_DIR:-}" ]; then mkdir -p "$LC_VAL_DIR"; printf '%s' "$3" > "$LC_VAL_DIR/$2"; fi
+fi
 exit 0
 '''
 
@@ -144,6 +173,8 @@ class Harness:
         (cfg / "age.pub").write_text("age1selftestfake\n", encoding="utf-8")
         self.lc_log = self.root / "lc.log"
         self.lc_val = self.root / "lc.val"
+        self.lc_vals = self.root / "lc_vals"
+        self.lc_vals.mkdir(exist_ok=True)
         self.lc_log.write_bytes(b"")
         pybin = str(pathlib.Path(sys.executable).parent)
         self.env = {
@@ -154,6 +185,7 @@ class Harness:
             "AISANDBOX_LAUNCHCTL": str(self.lc),
             "LC_LOG": str(self.lc_log),
             "LC_VAL": str(self.lc_val),
+            "LC_VAL_DIR": str(self.lc_vals),
             "SECRETMGR_SECRETCTL": str(self.app / "secretctl"),
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
@@ -191,11 +223,12 @@ class Harness:
 def test_set_lens_trailing_lf(base):
     h = Harness(base, "set_lens")
     wanted = b"-----BEGIN KEY-----\nPEM=1\nTAIL\n\n"
-    r = h.run_sh("secret_store.sh", ["set", "PEM_KEY"], stdin=wanted + b"\n")
+    r = h.run_sh("secret_store.sh", ["set", "PEM_KEY"], stdin=wanted)
     check("set 多行值 rc=0", r.returncode == 0, r.stderr.decode("utf-8", "replace"))
     stored = h.db / "aisandbox-secrets.v2" / "PEM_KEY"
-    check("set 后端存储字节一致", stored.is_file() and stored.read_bytes() == wanted,
-          f"len={len(stored.read_bytes()) if stored.is_file() else -1} want={len(wanted)}")
+    stored_want = b"b64:" + base64.b64encode(wanted)
+    check("set 后端存储为存储层 b64 编码", stored.is_file() and stored.read_bytes() == stored_want,
+          f"stored={stored.read_bytes()[:20] if stored.is_file() else None!r} want_len={len(stored_want)}")
     val = h.lc_val.read_bytes() if h.lc_val.is_file() else b""
     check("set 注入保留多个尾 LF", val == wanted, f"len={len(val)} want={len(wanted)}")
     log = h.lc_log.read_bytes()
@@ -318,8 +351,8 @@ def test_secretctl_cli(base):
     check("secretctl --help rc=0", r3.returncode == 0, r3.stderr)
     check("secretctl --help 退出码 3 仅 NUL", "3 值含 NUL" in help_text and "值含换行" not in help_text,
           help_text[-400:])
-    check("secretctl --help 写明 b64: 前缀协议",
-          "以 b64: 开头" in help_text and "b64:<base64>" in help_text, help_text[-500:])
+    check("secretctl --help 写明存储层 b64 协议",
+          "存储层已编码的 b64:" in help_text and "原样透出" in help_text and "b64:<base64>" in help_text, help_text[-600:])
     check("secretctl --help set 写明多行合法",
           "LF/CR 合法" in help_text and "值禁换行" not in help_text, help_text[-500:])
 

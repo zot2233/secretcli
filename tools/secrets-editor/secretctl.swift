@@ -38,10 +38,11 @@ let STDERR = FileHandle.standardError
 func errLine(_ s: String) { STDERR.write((s + "\n").data(using: .utf8)!) }
 func die(_ s: String, _ code: Int32) -> Never { errLine(s); exit(code) }
 
-/// pairs 线协议是否需要 b64 包装：含 LF/CR，或原文本身以 `b64:` 开头。
-/// 后者也必须包装，否则消费方会把普通值的 `b64:` 前缀误解成编码标记（CR 2026-12-23）。
+/// pairs 线协议是否需要 b64 包装：仅直接存储值含 LF/CR 时需要。
+/// 存储层（secret_store.sh）已把原始多行值或原文以 `b64:` 开头的值编码为
+/// `b64:<base64(原文)>`；这些已存储行必须原样透出，由注入器恰好解一层（CR 2026-12-23）。
 func pairNeedsB64(_ d: Data) -> Bool {
-    d.contains(0x0A) || d.contains(0x0D) || d.starts(with: Data("b64:".utf8))
+    d.contains(0x0A) || d.contains(0x0D)
 }
 
 /// 纯逻辑自检（--selftest，不碰钥匙串）
@@ -54,9 +55,9 @@ func secretctlSelfTest() -> Int32 {
     check("pairs 普通值不编码", !pairNeedsB64(Data("plain".utf8)))
     check("pairs LF 编码", pairNeedsB64(Data("a\nb".utf8)))
     check("pairs CR 编码", pairNeedsB64(Data("a\rb".utf8)))
-    check("pairs 普通 b64: 前缀也编码", pairNeedsB64(Data("b64:SGVsbG8=".utf8)))
-    check("pairs 仅 b64: 也编码", pairNeedsB64(Data("b64:".utf8)))
-    check("pairs 空格后 b64: 不编码", !pairNeedsB64(Data(" b64:x".utf8)))
+    check("pairs 已存 b64: 前缀不再包装", !pairNeedsB64(Data("b64:SGVsbG8=".utf8)))
+    check("pairs 仅 b64: 不包装", !pairNeedsB64(Data("b64:".utf8)))
+    check("pairs 空格后 b64: 不包装", !pairNeedsB64(Data(" b64:x".utf8)))
     print(fail == 0 ? "SECRETCTL SELFTEST PASS" : "SECRETCTL SELFTEST FAIL \(fail)")
     return fail == 0 ? 0 : 1
 }
@@ -68,8 +69,8 @@ let USAGE = """
   exists KEY                            存在 rc=0；不存在 rc=1；故障 rc=6
   set KEY [--stdin-file P]              从 stdin 或 600 临时件写入（LF/CR 合法；NUL 拒收；协议剥 1 个尾 LF）
   delete KEY                            删除条目
-  pairs [--exclude-master]              内部接口：KEY<TAB>VALUE；含 LF/CR 或值以 b64: 开头时发 KEY<TAB>b64:<base64>
-                                        （跳过空值/非 UTF-8/含 NUL，汇总写 stderr；--exclude-master 另跳过 *_MASTER，跳过不计入 rc）
+  pairs [--exclude-master]              内部接口：KEY<TAB>VALUE；存储层已编码的 b64: 行原样透出（注入器只解一层），
+                                        仅直接含 LF/CR 的值发 KEY<TAB>b64:<base64>（跳过空值/非 UTF-8/含 NUL；--exclude-master 另跳过 *_MASTER）
   migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
                                         从登录钥匙串搬到 --keychain 指定库
   --require-acl                         建 ACL 失败即中止写入（rc=6），不静默降级为默认访问控制
@@ -412,8 +413,8 @@ case "pairs":
         }
         guard !d.isEmpty else { emptySkip += 1; errLine("SKIPEMPTY\t\(k)"); continue }
         // 行协议保护（X-04 2026-12-13；2026-12-20 与在役协议对齐）：NUL 无法还原进环境变量，
-        // 源头拒发（SKIPNUL，只记键名，值不出现在 stdout/stderr）；含 LF/CR 或原文以 b64: 开头的值改发
-        // KEY<TAB>b64:<base64>（PEM 类凭据与普通 b64: 字符串都照常注入，消费方 inject_env.sh 负责解码还原）。
+        // 源头拒发（SKIPNUL，只记键名，值不出现在 stdout/stderr）；直接存储值含 LF/CR 时发
+        // KEY<TAB>b64:<base64>；存储层已编码的 b64: 行原样透出，由 inject_env.sh 恰好解一层。
         if d.contains(0x00) {
             nulSkip += 1
             errLine("SKIPNUL\t\(k)")

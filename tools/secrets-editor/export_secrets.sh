@@ -39,6 +39,7 @@ SVC="${AISANDBOX_EXPORT_SERVICE:-${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}}
 KC="${AISANDBOX_EXPORT_KEYCHAIN:-}"
 # R-9a：三件套装在同一处时用本目录的 wrapper（其默认服务即 .v2），不再落到裸后端。
 if [ -x "$HERE/secretcli" ]; then STORE="$HERE/secretcli"
+elif [ -x "$HOME/.local/bin/secretcli" ]; then STORE="$HOME/.local/bin/secretcli"
 elif [ -x "$HERE/secretctl" ]; then STORE="$HERE/secretctl"
 else STORE="$HOME/.local/bin/secretcli"; fi
 # 统一出口：无论选中 wrapper 还是裸后端，都显式指定服务，避免读错库。
