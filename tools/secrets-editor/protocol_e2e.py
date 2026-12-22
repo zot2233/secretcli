@@ -20,6 +20,9 @@ import tempfile
 from selftest import Harness, HERE
 
 INJECT_SRC = HERE.parent / "env-inject" / "inject_env.sh"
+EXPORT_SRC = HERE / "export_secrets.sh"
+# 可由 --inject/--export/--mcp-server 覆盖为实际部署副本（临时 HOME 下仍脱敏、假后端）
+OVERRIDE = {"inject": None, "export": None, "mcp": None}
 SERVICE = "aisandbox-secrets.v2"
 PASS = 0
 FAIL = 0
@@ -39,7 +42,8 @@ def prepare(base, name, wrapper_src):
     h = Harness(base, name)
     wrapper_dst = h.app / "secret_store.sh"
     shutil.copy2(wrapper_src, wrapper_dst)
-    shutil.copy2(INJECT_SRC, h.app / "inject_env.sh")
+    shutil.copy2(OVERRIDE["inject"] or INJECT_SRC, h.app / "inject_env.sh")
+    shutil.copy2(OVERRIDE["export"] or EXPORT_SRC, h.app / "export_secrets.sh")
     txt = wrapper_dst.read_text(encoding="utf-8")
     if "PIN_SHA256" in txt:
         fake_sha = hashlib.sha256((h.app / "secretctl").read_bytes()).hexdigest()
@@ -122,6 +126,9 @@ case "$1" in
     printf 'GOOD_KEY\tplain-good\n'
     printf 'BAD_B64\tb64:!!!not-canonical!!!\n'
     printf 'BAD_NUL\tb64:AAAA\n'
+    printf 'BAD_NOPAD\tb64:YQ\n'
+    printf 'BAD_NONCANON\tb64:YR==\n'
+    printf 'BAD_EMPTY\tb64:\n'
     exit 0 ;;
   *) exit 0 ;;
 esac
@@ -130,23 +137,45 @@ esac
     clear_lc(hb)
     r = hb.run_sh("inject_env.sh", [], env_extra={"AISANDBOX_KCH_SERVICE": SERVICE})
     check("E2E 注入器非法 b64 rc=11", r.returncode == 11, f"rc={r.returncode}")
-    check("E2E 注入器非法 b64 未 setenv", lc_value(hb, "BAD_B64") is None)
-    check("E2E 注入器 NUL b64 未 setenv", lc_value(hb, "BAD_NUL") is None)
+    err = r.stderr.decode("utf-8", "replace")
+    for key in ("BAD_B64", "BAD_NUL", "BAD_NOPAD", "BAD_NONCANON", "BAD_EMPTY"):
+        check(f"E2E 注入器非法 b64 未 setenv {key}", lc_value(hb, key) is None)
+        check(f"E2E 注入器报 b64 还原失败 {key}", f"b64 还原失败：{key}" in err, err[:600])
     check("E2E 注入器仍注入合法值", lc_value(hb, "GOOD_KEY") == b"plain-good",
           repr(lc_value(hb, "GOOD_KEY")))
-    err = r.stderr.decode("utf-8", "replace")
-    check("E2E 注入器报 BAD_B64", "b64 还原失败：BAD_B64" in err, err[:400])
-    check("E2E 注入器报 BAD_NUL", "b64 还原失败：BAD_NUL" in err, err[:400])
 
-    if wrapper_src.resolve() == (HERE / "secret_store.sh").resolve():
-        hs = prepare(base, "e2e_badstore", wrapper_src)
-        hs.put(SERVICE, "BAD_STORED", b"b64:!!!not-canonical!!!")
-        r = hs.run_sh("secret_store.sh", ["get", "BAD_STORED"])
-        check("E2E wrapper 拒绝非法存储 b64", r.returncode != 0 and r.stdout == b"",
-              f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
-        r = hs.run_sh("secret_store.sh", ["lens"])
-        check("E2E lens 拒绝非法存储 b64", r.returncode == 7 and b"BAD_STORED\t" not in r.stdout,
-              f"rc={r.returncode} out={r.stdout!r}")
+    hs = prepare(base, "e2e_badstore", wrapper_src)
+    bad_cases = [
+        ("BAD_ALPHABET", b"b64:!!!not-canonical!!!"),
+        ("BAD_B64_NUL", b"b64:AAAA"),
+        ("BAD_B64_NOPAD", b"b64:YQ"),
+        ("BAD_B64_NONCANON", b"b64:YR=="),
+        ("BAD_B64_EMPTY", b"b64:"),
+    ]
+    for key, raw_val in bad_cases:
+        hs.put(SERVICE, key, raw_val)
+        rr = hs.run_sh("secret_store.sh", ["get", key])
+        check(f"E2E wrapper 拒绝非法存储 b64 {key}",
+              rr.returncode != 0 and rr.stdout == b"",
+              f"rc={rr.returncode} out={rr.stdout!r} err={rr.stderr!r}")
+    rr = hs.run_sh("secret_store.sh", ["get", "BAD_B64_NOPAD"])
+    check("E2E wrapper b64:YQ 非零且无 stdout", rr.returncode == 6 and rr.stdout == b"",
+          f"rc={rr.returncode} out={rr.stdout!r}")
+    rr = hs.run_sh("secret_store.sh", ["get", "BAD_B64_NONCANON"])
+    check("E2E wrapper 非 canonical b64 rc=6", rr.returncode == 6 and rr.stdout == b"",
+          f"rc={rr.returncode} out={rr.stdout!r}")
+    rr = hs.run_sh("secret_store.sh", ["get", "BAD_B64_NUL"])
+    check("E2E wrapper 解码 NUL rc=6", rr.returncode == 6 and rr.stdout == b"",
+          f"rc={rr.returncode} out={rr.stdout!r}")
+    rr = hs.run_sh("secret_store.sh", ["lens"])
+    check("E2E lens 拒绝非法存储 b64", rr.returncode == 7 and all(
+        f"{k}\t".encode() not in rr.stdout for k, _ in bad_cases),
+        f"rc={rr.returncode} out={rr.stdout!r}")
+    hs.put(SERVICE, "OK_B64", b"b64:YQ==")
+    rr = hs.run_sh("secret_store.sh", ["get", "OK_B64"])
+    check("E2E wrapper 合法 canonical b64 get 还原 a",
+          rr.returncode == 0 and rr.stdout == b"a\n",
+          f"rc={rr.returncode} out={rr.stdout!r}")
 
 
 def test_failfile(base, wrapper_src):
@@ -236,6 +265,39 @@ def test_w667_raw_trailing(base, wrapper_src):
               f"got={lc_value(h, key)!r} want={expected!r}")
 
 
+def test_delete_backup_same_source(base, wrapper_src):
+    h = prepare(base, "e2e_delete_backup", wrapper_src)
+    h.put(SERVICE, "BK_KEY", b"backup-me")
+    out_a = h.home / "exports-default"
+    r = h.run_sh("secret_store.sh", ["delete", "BK_KEY"],
+                 env_extra={"AISANDBOX_EXPORT_DIR": str(out_a)})
+    check("删除前备份 默认服务 rc=0", r.returncode == 0,
+          r.stderr.decode("utf-8", "replace")[:300])
+    backups = sorted(out_a.glob("backup-*.env.age"))
+    check("删除前备份 默认服务生成归档", len(backups) == 1, str(backups))
+    if backups:
+        data = backups[0].read_bytes()
+        check("删除前备份 默认服务归档含被删键",
+              b"BK_KEY='" in data and b"backup-me" in data, data[:300].decode("utf-8", "replace"))
+    check("删除前备份 默认服务键已删", h.keys(SERVICE) == [])
+
+    other = "aisandbox-other"
+    h.put(other, "BK_OTHER", b"other-val")
+    out_b = h.home / "exports-other"
+    r = h.run_sh("secret_store.sh", ["--service", other, "delete", "BK_OTHER"],
+                 env_extra={"AISANDBOX_EXPORT_DIR": str(out_b)})
+    check("删除前备份 非默认服务 rc=0", r.returncode == 0,
+          r.stderr.decode("utf-8", "replace")[:300])
+    backups = sorted(out_b.glob("backup-*.env.age"))
+    check("删除前备份 非默认服务生成归档", len(backups) == 1, str(backups))
+    if backups:
+        data = backups[0].read_bytes()
+        check("删除前备份 非默认服务归档含被删键（服务透传）",
+              b"BK_OTHER='" in data and b"other-val" in data,
+              data[:300].decode("utf-8", "replace"))
+    check("删除前备份 非默认服务键已删", h.keys(other) == [])
+
+
 def test_export_source_restore(base, wrapper_src):
     h = prepare(base, "e2e_export", wrapper_src)
     cases = [
@@ -249,9 +311,9 @@ def test_export_source_restore(base, wrapper_src):
         r = h.run_sh("secret_store.sh", ["set", key], stdin=val)
         check(f"EXPORT set {key} rc=0", r.returncode == 0,
               r.stderr.decode("utf-8", "replace")[:200])
-    r = h.run_sh("export_secrets.sh", [])
-    check("EXPORT rc=0", r.returncode == 0, r.stderr.decode("utf-8", "replace")[:400])
     outdir = h.home / ".config/aisandbox/exports"
+    r = h.run_sh("export_secrets.sh", [], env_extra={"AISANDBOX_EXPORT_DIR": str(outdir)})
+    check("EXPORT rc=0", r.returncode == 0, r.stderr.decode("utf-8", "replace")[:400])
     backups = sorted(outdir.glob("backup-*.env.age"))
     check("EXPORT 生成一份备份", len(backups) == 1, str(backups))
     if len(backups) == 1:
@@ -266,7 +328,7 @@ def test_export_source_restore(base, wrapper_src):
 
 
 def test_mcp_restore(base, wrapper_src):
-    server_src = pathlib.Path(os.environ.get(
+    server_src = pathlib.Path(OVERRIDE["mcp"] or os.environ.get(
         "SECRETCLI_MCP_SERVER",
         str(pathlib.Path.home() / ".config/aisandbox/secretcli-mcp/server.py")))
     if not server_src.is_file():
@@ -282,6 +344,13 @@ def test_mcp_restore(base, wrapper_src):
         r = h.run_sh("secret_store.sh", ["set", key], stdin=val)
         check(f"MCP set {key} rc=0", r.returncode == 0,
               r.stderr.decode("utf-8", "replace")[:200])
+    # 绕过 wrapper 直接落库的合法/非法样本（模拟历史或外部写入）
+    h.put(SERVICE, "E2E_MCP_CANON", b"b64:YQ==")
+    h.put(SERVICE, "E2E_MCP_BAD_NOPAD", b"b64:YQ")
+    h.put(SERVICE, "E2E_MCP_BAD_NONCANON", b"b64:YR==")
+    h.put(SERVICE, "E2E_MCP_BAD_NUL", b"b64:AAAA")
+    h.put(SERVICE, "E2E_MCP_BAD_EMPTY", b"b64:")
+    h.put(SERVICE, "E2E_MCP_RAW_NUL", b"abc\x00def")
     cfg = h.home / ".config/aisandbox"
     fake_bin = cfg / "secretctl"
     shutil.copy2(h.app / "secretctl", fake_bin)
@@ -299,12 +368,18 @@ def test_mcp_restore(base, wrapper_src):
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
         "out = {}\n"
         "for k in sys.argv[2:]:\n"
-        "    v, n = m._get_value(k)\n"
-        "    out[k] = {'value': v, 'bytes': n}\n"
+        "    try:\n"
+        "        v, n = m._get_value(k)\n"
+        "        out[k] = {'ok': True, 'value': v, 'bytes': n}\n"
+        "    except Exception as e:\n"
+        "        out[k] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)}\n"
         "print(json.dumps(out))\n"
     )
+    positive = list(cases) + ["E2E_MCP_CANON"]
+    negative = ["E2E_MCP_BAD_NOPAD", "E2E_MCP_BAD_NONCANON",
+                "E2E_MCP_BAD_NUL", "E2E_MCP_BAD_EMPTY", "E2E_MCP_RAW_NUL"]
     r = subprocess.run(
-        [sys.executable, "-B", "-c", driver, str(server_copy), *cases.keys()],
+        [sys.executable, "-B", "-c", driver, str(server_copy), *positive, *negative],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=h.env, text=True,
     )
     check("MCP _get_value rc=0", r.returncode == 0, (r.stderr or "")[-500:])
@@ -312,16 +387,35 @@ def test_mcp_restore(base, wrapper_src):
         got = json.loads(r.stdout)
         for key, val in cases.items():
             check(f"MCP 还原 {key} 原字节",
-                  got.get(key, {}).get("value") == val.decode("utf-8")
-                  and got.get(key, {}).get("bytes") == len(val),
+                  got.get(key, {}).get("ok") is True
+                  and got[key].get("value") == val.decode("utf-8")
+                  and got[key].get("bytes") == len(val),
                   f"got={got.get(key)} want={val!r}")
+        check("MCP 还原 canonical b64",
+              got.get("E2E_MCP_CANON", {}).get("ok") is True
+              and got["E2E_MCP_CANON"].get("value") == "a"
+              and got["E2E_MCP_CANON"].get("bytes") == 1,
+              f"got={got.get('E2E_MCP_CANON')}")
+        for key in negative:
+            check(f"MCP fail-closed {key}",
+                  got.get(key, {}).get("ok") is False,
+                  f"got={got.get(key)}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wrapper", default=str(HERE / "secret_store.sh"),
                     help="wrapper 路径（默认修复后的源码 wrapper）")
+    ap.add_argument("--inject", default=None,
+                    help="inject_env.sh 路径（实际部署副本验收用）")
+    ap.add_argument("--export", default=None,
+                    help="export_secrets.sh 路径（实际部署副本验收用）")
+    ap.add_argument("--mcp-server", default=None,
+                    help="secretcli-mcp/server.py 路径（实际部署副本验收用）")
     args = ap.parse_args()
+    OVERRIDE["inject"] = pathlib.Path(args.inject).resolve() if args.inject else None
+    OVERRIDE["export"] = pathlib.Path(args.export).resolve() if args.export else None
+    OVERRIDE["mcp"] = pathlib.Path(args.mcp_server).resolve() if args.mcp_server else None
     wrapper_src = pathlib.Path(args.wrapper).resolve()
     with tempfile.TemporaryDirectory(prefix="secretcli-protocol-e2e.") as td:
         base = pathlib.Path(td)
@@ -330,6 +424,7 @@ def main():
         test_failfile(base, wrapper_src)
         test_delete_unregistered(base, wrapper_src)
         test_w667_raw_trailing(base, wrapper_src)
+        test_delete_backup_same_source(base, wrapper_src)
         test_export_source_restore(base, wrapper_src)
         test_mcp_restore(base, wrapper_src)
     print("----")
