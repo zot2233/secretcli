@@ -11,9 +11,9 @@
 //   | migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
 //   | --help | -h | --version
 // 退出码：
-//   0 成功 / 1 未找到 / 2 用法或变量名非法 / 3 值含换行或 NUL / 4 输入文件不存在
+//   0 成功 / 1 未找到 / 2 用法或变量名非法 / 3 值含 NUL / 4 输入文件不存在
 //   5 值为空 / 6 钥匙串错误（含删除失败、ACL 建立失败且给了 --require-acl）/ 7 条目不存在或 migrate 失败
-//   11 pairs 专用：部分条目被跳过（读取失败/空值/非 UTF-8），其余条目已正常输出（P1-6）
+//   11 pairs 专用：部分条目被跳过（读取失败/空值/非 UTF-8/含 NUL/键名非法），其余条目已正常输出（P1-6）
 //
 // 2026-12-13 修复要点（对应裁决编号）：
 //   C-12 --names-only 独立于 --dry-run 生效，只读键名、绝不读值/写库；
@@ -38,21 +38,44 @@ let STDERR = FileHandle.standardError
 func errLine(_ s: String) { STDERR.write((s + "\n").data(using: .utf8)!) }
 func die(_ s: String, _ code: Int32) -> Never { errLine(s); exit(code) }
 
+/// pairs 线协议是否需要 b64 包装：含 LF/CR，或原文本身以 `b64:` 开头。
+/// 后者也必须包装，否则消费方会把普通值的 `b64:` 前缀误解成编码标记（CR 2026-12-23）。
+func pairNeedsB64(_ d: Data) -> Bool {
+    d.contains(0x0A) || d.contains(0x0D) || d.starts(with: Data("b64:".utf8))
+}
+
+/// 纯逻辑自检（--selftest，不碰钥匙串）
+func secretctlSelfTest() -> Int32 {
+    var fail = 0
+    func check(_ name: String, _ cond: Bool) {
+        print("\(cond ? "PASS" : "FAIL") \(name)")
+        if !cond { fail += 1 }
+    }
+    check("pairs 普通值不编码", !pairNeedsB64(Data("plain".utf8)))
+    check("pairs LF 编码", pairNeedsB64(Data("a\nb".utf8)))
+    check("pairs CR 编码", pairNeedsB64(Data("a\rb".utf8)))
+    check("pairs 普通 b64: 前缀也编码", pairNeedsB64(Data("b64:SGVsbG8=".utf8)))
+    check("pairs 仅 b64: 也编码", pairNeedsB64(Data("b64:".utf8)))
+    check("pairs 空格后 b64: 不编码", !pairNeedsB64(Data(" b64:x".utf8)))
+    print(fail == 0 ? "SECRETCTL SELFTEST PASS" : "SECRETCTL SELFTEST FAIL \(fail)")
+    return fail == 0 ? 0 : 1
+}
+
 let USAGE = """
 用法：secretctl [--service S] [--keychain P] [-q|--quiet] [--require-acl] <子命令>
   list                                  列出全部键名（不含值）
   get KEY                               输出值（协议：值后恰好追加 1 个 LF）
   exists KEY                            存在 rc=0；不存在 rc=1；故障 rc=6
-  set KEY [--stdin-file P]              从 stdin 或 600 临时件写入（值禁换行/NUL）
+  set KEY [--stdin-file P]              从 stdin 或 600 临时件写入（LF/CR 合法；NUL 拒收；协议剥 1 个尾 LF）
   delete KEY                            删除条目
-  pairs [--exclude-master]              内部接口：KEY<TAB>VALUE（跳过空值/非 UTF-8/多行值，汇总写 stderr；
-                                        --exclude-master 另跳过 *_MASTER 主密码类，跳过不计入 rc）
+  pairs [--exclude-master]              内部接口：KEY<TAB>VALUE；含 LF/CR 或值以 b64: 开头时发 KEY<TAB>b64:<base64>
+                                        （跳过空值/非 UTF-8/含 NUL，汇总写 stderr；--exclude-master 另跳过 *_MASTER，跳过不计入 rc）
   migrate-from-login [--dry-run] [--overwrite] [--names-only] [--expect N] [--verbose]
                                         从登录钥匙串搬到 --keychain 指定库
   --require-acl                         建 ACL 失败即中止写入（rc=6），不静默降级为默认访问控制
   --help | -h                           本帮助
   --version                             版本
-退出码：0 成功 / 1 未找到 / 2 用法或名非法 / 3 值含换行或 NUL / 4 输入文件不存在
+退出码：0 成功 / 1 未找到 / 2 用法或名非法 / 3 值含 NUL / 4 输入文件不存在
         5 值为空 / 6 钥匙串错误（含删除失败、--require-acl 下 ACL 建立失败）/ 7 条目不存在或 migrate 失败
         11 pairs 部分跳过（其余条目已输出，跳过项明细见 stderr）
 """
@@ -93,6 +116,7 @@ if cmd == "--version" || cmd == "version" {
     print("secretctl 1.3.3")
     exit(0)
 }
+if cmd == "--selftest" { exit(secretctlSelfTest()) }
 let rest = Array(args.dropFirst())
 
 func isValidKey(_ k: String) -> Bool {
@@ -365,6 +389,7 @@ case "pairs":
     // P1-6（2026-12-13）：逐条容错——单条读取失败（含钥匙串 ACL 拒读，OSStatus -128）
     // 不再整轮 die(6)，只跳过该条并记账；其余条目正常输出，最终以 rc=11 报「部分跳过」。
     // 2026-12-20 多行值：含 LF/CR 的值发 KEY<TAB>b64:<base64>；含 NUL 的值拒发（SKIPNUL）。
+    // CR 2026-12-23：原文以 b64: 开头时也走同一包装，消除「普通值前缀」与编码标记的歧义。
     var emptySkip = 0, utf8Skip = 0, readFail = 0, nulSkip = 0, invalidSkip = 0
     // F13：--exclude-master 让「默认不输出主密码类」落在后端这一层；跳过不计入 rc，
     // 以免改变注入器现有的 rc=11 语义（注入器自己也过滤，两者互不依赖）。
@@ -387,14 +412,14 @@ case "pairs":
         }
         guard !d.isEmpty else { emptySkip += 1; errLine("SKIPEMPTY\t\(k)"); continue }
         // 行协议保护（X-04 2026-12-13；2026-12-20 与在役协议对齐）：NUL 无法还原进环境变量，
-        // 源头拒发（SKIPNUL，只记键名，值不出现在 stdout/stderr）；含 LF/CR 的多行值改发
-        // KEY<TAB>b64:<base64>（PEM 类凭据照常注入，消费方 inject_env.sh 负责解码还原）。
+        // 源头拒发（SKIPNUL，只记键名，值不出现在 stdout/stderr）；含 LF/CR 或原文以 b64: 开头的值改发
+        // KEY<TAB>b64:<base64>（PEM 类凭据与普通 b64: 字符串都照常注入，消费方 inject_env.sh 负责解码还原）。
         if d.contains(0x00) {
             nulSkip += 1
             errLine("SKIPNUL\t\(k)")
             continue
         }
-        if d.contains(0x0A) || d.contains(0x0D) {
+        if pairNeedsB64(d) {
             out("\(k)\tb64:\(d.base64EncodedString())")
             continue
         }

@@ -65,7 +65,7 @@ install -m 755 export_secrets.sh  "$HOME/.local/bin/export_secrets.sh"
 装在 `~/.config/aisandbox` 这类单脚本位置时走回落；裸 `secretctl` 的默认服务是 legacy `aisandbox-secrets`，
 因此不允许裸调。`memory_inject.py` 是另一套两步解析（同目录 `secretctl` → `~/.local/bin/secretcli` 回落，可用 `SECRETMGR_SECRETCTL` 覆盖），两者不共用。
 `secretcli --service S export` 导出 S 库；`delete` 前的备份与被删库同源（同一 `--service`/`--keychain`）。
-注入登记表按「服务:钥匙串」分区为 `~/.config/aisandbox/.injected_keys.<sha256前12位>`，各服务互不覆盖；旧版全局单列 `.injected_keys` 由 `tools/env-inject/inject_env.sh` 下次运行时一次性迁移并删除。`memory_inject.py purge` 默认只删除记忆总册派生出的托管键（非托管键只告警），确需清空整个 `aisandbox-memory` 服务须显式 `purge --all`，删除前不备份、不可恢复。
+注入登记表按「服务:钥匙串」分区为 `~/.config/aisandbox/.injected_keys.<sha256前12位>`，各服务互不覆盖；旧版全局单列 `.injected_keys` 由 `tools/env-inject/inject_env.sh` 下次运行时一次性迁移并删除。`memory_inject.py purge` 默认只删除记忆总册派生出的托管键（非托管键只告警），确需清空整个 `aisandbox-memory` 服务须显式 `purge --all`，删除前不备份、不可恢复；缺记忆总册时 `purge --all` 仍可执行，默认 `purge`/`status`/`apply` 仍要求总册存在。
 
 ### 3. GUI（可选）
 
@@ -82,8 +82,8 @@ sh build_secretmgr.sh
 - 锁定启动**不等数据、不等 52pt 安全区**：`LockBoot.lockedAtLaunch` 让首帧直接给锁定页（旧行为是全透明等到 2s 兜底）。
 - 锁定页整窗覆盖：工具栏整条收起、标题/计数/账户胶囊一并隐藏，遮罩向上顶满工具栏带。
 - 解锁零位移：锁定态内容层补 52pt 顶距（补回工具栏收起带走的高度），解锁那帧工具栏与顶距同时归位。
-- 解锁后的载入幕：`veilOn = locked || busy || rows.isEmpty`，幕未落时工具栏条目也一起隐身，避免「条目先出、内容后到」。
-- 验收通道（默认关闭）：`MGR_UNLOCK_DELAY=<秒>` 启动 N 秒后程序化解锁（跳过系统认证），仅用于连拍核对解锁瞬间。
+- 解锁后的载入幕：`veilOn = locked || busy || (rows.isEmpty && !firstLoadDone && listError == nil)`；只在首载未完成时遮盖，空库成功/首载失败会直接露出空态或错误重试与可用工具栏。
+- 验收解锁通道（仅 DEBUG 测试构建；发布构建不编译）：`MGR_UNLOCK_DELAY=<秒>` 启动 N 秒后程序化解锁（跳过系统认证），仅用于连拍核对解锁瞬间；发布构建不能经环境变量置 `valueAuthOK`。
 
 ### 启动即锁与锁定态（v2.74.0）
 
@@ -136,6 +136,8 @@ secretcli export               # age 公钥加密备份到导出目录
 
 全局选项 `--service S` / `--keychain P` / `--quiet` 必须写在子命令之前。
 
+`secretcli set` 接受含 LF/CR 的多行值；stdin 协议信封只剥 1 个尾 LF，其余尾换行逐字节保留。退出码 3 只表示值含 NUL（空值为 5），不再表示含换行。
+
 没有 `age` 时 `secretcli delete` 会在备份步骤停下（rc=8，条目未删）。检测一行：
 
 ```sh
@@ -151,7 +153,7 @@ sh tools/env-inject/inject_env.sh --dry-run   # 只读校验
 sh tools/env-inject/inject_env.sh
 ```
 
-`pairs` 是内部接口（一次输出全部明文），只允许注入器调用；`inject_env.sh` 在内部自设 `AISANDBOX_ALLOW_PAIRS=1`，直接调用 `secretcli pairs` 才会被拒。退出码 0 全部注入，11 部分跳过或部分失败，其他为后端硬故障。
+`pairs` 是内部接口（一次输出全部明文），只允许注入器调用；`inject_env.sh` 在内部自设 `AISANDBOX_ALLOW_PAIRS=1`，直接调用 `secretcli pairs` 才会被拒。`pairs` 对含 LF/CR 或原文以 `b64:` 开头的值统一输出 `KEY<TAB>b64:<base64>`（避免普通 `b64:` 前缀被当编码标记）；注入器严格校验 canonical base64，非法载荷 fail-closed。退出码 0 全部注入，11 部分跳过或部分失败，其他为后端硬故障。
 
 ### 单向下行同步
 

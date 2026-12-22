@@ -15,11 +15,11 @@
 #   全局选项：--service S | --keychain P | --quiet（必须放在子命令之前）
 #
 # 退出码：
-#   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含换行 / 5 值为空
+#   0 成功 / 1 未找到(absent) / 2 用法或键名非法 / 3 值含 NUL（LF/CR 合法；pairs 以 b64: 包装）/ 5 值为空
 #   6 钥匙串错误（含 set 后无法确认条目状态）/ 7 删除失败或 lens 取值失败
 #   8 已写入但回读失败／删除前备份失败（条目未删）
 #   9 写入后条目消失（跳过注入）/ 10 环境变量设置或清除失败 / 64 status|has 缺参
-#   11 pairs 部分条目被跳过（读取失败/空值/非 UTF-8；其余条目已输出，不视为成功）
+#   11 pairs 部分条目被跳过（读取失败/空值/非 UTF-8/含 NUL/键名非法；其余条目已输出，不视为成功）
 #
 # 删除纪律（2026-12-16 R-1）：`delete` 默认先调同目录 export_secrets.sh 做 age 加密备份，
 # 备份失败即 exit 8 且不删（与 README 的全局承诺一致）；批量删除可用 --no-backup 显式跳过。
@@ -38,6 +38,10 @@ BIN="$HERE/secretctl"
 SVC="${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}"
 KC=""
 QUIET=0
+# get 协议在值后恰好追加 1 个 LF；SOH 哨兵防止命令替换吞掉值自己的尾换行（CR 2026-12-23）
+NL='
+'
+SOH=$(printf '\001')
 # 注入清单（2026-12-19 S-3）：按「服务:钥匙串」sha256 前 12 位分区，各服务互不覆盖；
 # 默认服务同时兼容读取旧版全局单列文件 .injected_keys（迁移由 inject_env.sh 落盘时完成）。
 REG_DIR="$HOME/.config/aisandbox"
@@ -168,10 +172,14 @@ case "$CMD" in
     set -e
     [ "$WRC" -eq 0 ] || exit "$WRC"
     # 2) 回读校验（同一 --keychain）：失败＝已写入但回读失败，专用 rc=8，不再谎报写入失败
+    # 哨兵法：get 在值后恰好追加 1 个协议 LF；SOH 阻止 $() 吞掉值自己的尾换行，
+    # 随后只剥哨兵与那 1 个协议 LF（CR 2026-12-23：多行值往返不得丢尾字节）。
     set +e
-    VAL=$(runbin get "$KEY")
+    VAL=$(runbin get "$KEY"; _grc=$?; printf '%s' "$SOH"; exit "$_grc")
     GRC=$?
     set -e
+    VAL=${VAL%"$SOH"}
+    VAL=${VAL%"$NL"}
     [ "$GRC" -eq 0 ] || { echo "已写入钥匙串，但回读失败（rc=${GRC}），未注入环境" >&2; exit 8; }
     # 3) 主密码类不注入环境（P0：KDBX_MASTER 等 *_MASTER 无消费者，禁暴露）
     case "$KEY" in
@@ -269,15 +277,10 @@ case "$CMD" in
         echo "已从钥匙串删除，但环境变量清除失败（重启后自愈）" >&2
         exit 10
       fi
-    elif is_default_scope; then
-      # S-4 兜底：登记表丢行（注入器旧版整表重写等）时仍幂等清理环境，避免明文残留到重启；
-      # 仅限默认服务——S-3 分区后，别的 --service 删同名键不得误清默认库的环境变量。
-      if "$LC" unsetenv "$KEY" 2>/dev/null; then
-        echo "已从钥匙串删除；登记缺失，已按兜底清除环境变量：$KEY" >&2
-      else
-        echo "已从钥匙串删除；登记缺失，环境变量清除失败（重启后自愈）" >&2
-      fi
     fi
+    # CR 2026-12-23：登记缺失时不按「默认服务」兜底 unsetenv——未登记键可能是
+    # --no-inject 写入、旧版遗留或别家/用户设置的同名公共变量；残留交给登录注入器
+    # 的失效清理（只清本工具登记过的键），删除路径不得猜测归属。
     ;;
 
   status)
@@ -318,9 +321,11 @@ case "$CMD" in
       [ -n "$k" ] || continue
       case "$k" in *[!A-Za-z0-9_]*) INVALID=$((INVALID+1)); continue ;; esac
       set +e
-      raw=$(runbin get "$k" 2>/dev/null)
+      raw=$(runbin get "$k" 2>/dev/null; _grc=$?; printf '%s' "$SOH"; exit "$_grc")
       GRC=$?
       set -e
+      raw=${raw%"$SOH"}
+      raw=${raw%"$NL"}
       if [ "$GRC" -eq 0 ]; then
         n=$(printf '%s' "$raw" | wc -c | tr -d ' ')
         printf '%s\t%s\n' "$k" "$n"

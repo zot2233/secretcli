@@ -181,6 +181,24 @@ enum LoadGate {
     static var firstLoadDone = false
 }
 
+/// CR 2026-12-23 载入幕判定：只在锁定/忙碌，或「已解锁但首次加载尚未完成且没有错误」时显示。
+/// 空库（首载已完成、rows 空）与首载失败（listError 非空）必须露出空态/重试并恢复工具栏按钮。
+func shouldShowLoadVeil(locked: Bool, busy: Bool, rowsEmpty: Bool,
+                        firstLoadDone: Bool, hasListError: Bool) -> Bool {
+    if locked || busy { return true }
+    return rowsEmpty && !firstLoadDone && !hasListError
+}
+
+/// CR 2026-12-23：验收解锁只在带 DEBUG 的测试构建编译；发布构建（build_secretmgr.sh 的
+/// swiftc -O 不带 -DDEBUG）不包含 MGR_UNLOCK_DELAY / acceptanceUnlock。
+enum AcceptanceUnlock {
+#if DEBUG
+    static let compiledIn = true
+#else
+    static let compiledIn = false
+#endif
+}
+
 enum MetaStore {
     static var path: String {
         (NSHomeDirectory() as NSString).appendingPathComponent(".config/aisandbox/secretmgr.meta.json")
@@ -1430,7 +1448,8 @@ final class VM: ObservableObject {
         coexist = CoexistStore.load()
         let nc = NotificationCenter.default
         // BE-03/BE-04：观察者 token 被强持有；失焦收起已显示值；退出同步清剪贴板（PasteGuard 兜底）
-        // v2.75.1 验收用：程序化解锁（等同 authenticate() 成功分支：unlock → refresh）
+        // v2.75.1 验收用：程序化解锁（仅 DEBUG 构建编译；见 AcceptanceUnlock，CR 2026-12-23）
+#if DEBUG
         notifyTokens.append(nc.addObserver(forName: Notification.Name("com.aisandbox.secretmgr.acceptanceUnlock"),
                                            object: nil, queue: .main) { [weak self] _ in
             // F-07（2026-12-22）：闭包体包 Task{@MainActor}——queue:.main 保证运行期在主线程，
@@ -1443,6 +1462,7 @@ final class VM: ObservableObject {
                 self.refresh()
             }
         })
+#endif
         notifyTokens.append(nc.addObserver(forName: NSWindow.didResignKeyNotification,
                                            object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -2948,7 +2968,10 @@ struct ContentView: View {
     @State private var searchMonitor: Any?   // v2.64.8：全局失焦监听句柄
     @State private var topGateSettled = false   // v2.68.6：首屏顶距是否已落定（52pt 安全区生效）
     /// v2.75.1：解锁后的载入幕开关——幕未落时工具栏条目也一起隐身，避免「条目先出、内容后到」的两段跳
-    private var veilOn: Bool { vm.locked || vm.busy || vm.rows.isEmpty }
+    private var veilOn: Bool {
+        shouldShowLoadVeil(locked: vm.locked, busy: vm.busy, rowsEmpty: vm.rows.isEmpty,
+                           firstLoadDone: LoadGate.firstLoadDone, hasListError: vm.listError != nil)
+    }
     @State private var topPad: CGFloat = 0          // v2.70.2：不再自加顶距，顶距交给系统安全区；未落定时内容不画
     @State private var memTotal = 0          // v2.67.2：犯错库条目总数（记忆总册 ERRTAG 去重）
     @State private var memInjected = 0       // v2.67.2：其中已注入 aisandbox-memory 的条数
@@ -3986,6 +4009,24 @@ func selfTest() -> Int32 {
     check("lens行 长度非数字作废", parseLensLine("GH\txx") == nil)
     check("协议尾LF只剥一层", stripFramingLF(Data("ab\n\n".utf8)) == Data("ab\n".utf8))
     check("无尾LF字节不动", stripFramingLF(Data("ab".utf8)) == Data("ab".utf8))
+    // ===== CR 2026-12-23：载入幕状态与验收门编译隔离 =====
+    check("载入幕 锁定显示", shouldShowLoadVeil(locked: true, busy: false, rowsEmpty: false,
+                                               firstLoadDone: true, hasListError: false))
+    check("载入幕 首载中显示", shouldShowLoadVeil(locked: false, busy: false, rowsEmpty: true,
+                                                firstLoadDone: false, hasListError: false))
+    check("载入幕 空库成功不盖", !shouldShowLoadVeil(locked: false, busy: false, rowsEmpty: true,
+                                                  firstLoadDone: true, hasListError: false))
+    check("载入幕 首载失败不盖", !shouldShowLoadVeil(locked: false, busy: false, rowsEmpty: true,
+                                                  firstLoadDone: false, hasListError: true))
+    check("载入幕 已出列表不盖", !shouldShowLoadVeil(locked: false, busy: false, rowsEmpty: false,
+                                                  firstLoadDone: false, hasListError: false))
+    check("载入幕 忙碌显示", shouldShowLoadVeil(locked: false, busy: true, rowsEmpty: false,
+                                              firstLoadDone: true, hasListError: false))
+#if DEBUG
+    check("验收解锁 DEBUG 编译开启", AcceptanceUnlock.compiledIn)
+#else
+    check("验收解锁 release 编译关闭", !AcceptanceUnlock.compiledIn)
+#endif
     check("SHA256 标准向量abc", sha256Hex(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     check("clip 长文截到200", clip(String(repeating: "x", count: 300)).count == 200)
     check("clip 短文不动", clip("short") == "short")
@@ -4441,6 +4482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // CR 2026-12-23：验收解锁通道只在 DEBUG 测试构建编译；发布构建（swiftc -O 不带 -DDEBUG）
+        // 不包含 MGR_UNLOCK_DELAY / acceptanceUnlock，不能经环境变量置 valueAuthOK=true。
+#if DEBUG
         // v2.75.1 验收通道：MGR_UNLOCK_DELAY=<秒> 时在 N 秒后程序化解锁（跳过系统认证），
         // 并经 acceptanceUnlock 处理器同时置 valueAuthOK=true（值可见门一并放行）——
         // 专供连拍核对「解锁瞬间」的本机验收环境，运行期不可远程触发；默认不设，放映行为仍是点击解锁＋系统认证。
@@ -4451,6 +4495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NotificationCenter.default.post(name: Notification.Name("com.aisandbox.secretmgr.acceptanceUnlock"), object: nil)
             }
         }
+#endif
         AppDelegate.enforceDocklessPolicy()
         UserGesture.install()                       // v2.75.1：解锁手势判据的事件源          // 尽早设，避免首帧前出现 Dock 瓦片
     }

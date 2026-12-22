@@ -30,6 +30,10 @@
 # 用法：secretcli [--service S] [--keychain P] export（脚本本身不接受参数）
 set -eu
 umask 077
+# get 协议在值后恰好追加 1 个 LF；哨兵防止命令替换吞掉值自己的尾换行（CR 2026-12-23）
+NL='
+'
+SOH=$(printf '\001')
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SVC="${AISANDBOX_EXPORT_SERVICE:-${AISANDBOX_KCH_SERVICE:-aisandbox-secrets.v2}}"
 KC="${AISANDBOX_EXPORT_KEYCHAIN:-}"
@@ -117,8 +121,14 @@ while IFS= read -r k; do
   case "$k" in
     *[!A-Za-z0-9_]*) echo "跳过非法键名（无法按名读取）：$k" >&2; continue ;;
   esac
-  if v=$(store get "$k" 2>"$GERR"); then
-    esc=$(printf '%s' "$v" | sed "s/'/'\\\\''/g")
+  if v=$(store get "$k" 2>"$GERR"; _grc=$?; printf '%s' "$SOH"; exit "$_grc"); then
+    v=${v%"$SOH"}
+    v=${v%"$NL"}
+    # sed 会给无尾 LF 的输入补一个 LF；先判定原值是否自带尾 LF，只在没有时去掉补的那个
+    case "$v" in *"$NL") _v_endnl=1 ;; *) _v_endnl=0 ;; esac
+    esc=$(printf '%s' "$v" | sed "s/'/'\\\\''/g"; _src=$?; printf '%s' "$SOH"; exit "$_src")
+    esc=${esc%"$SOH"}
+    [ "$_v_endnl" -eq 1 ] || esc=${esc%"$NL"}
     printf '%s=%s\n' "$k" "'$esc'" >> "$PLAIN"
     COUNT=$((COUNT+1))
   else

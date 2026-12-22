@@ -3,8 +3,8 @@
 # 只调 secretcli pairs（本脚本自设 AISANDBOX_ALLOW_PAIRS=1 门禁）。登录时把全部密钥注入 launchd 环境：
 #   - 逐条容错：pairs rc=11 表示「部分条目被跳过（读取失败/空值/非 UTF-8/含 NUL）」——已读到的条目照常注入，
 #     跳过的键名汇总到 stderr 并回 11，绝不把跳过当成功；
-#   - 多行值（2026-12-20 与在役协议对齐）：pairs 把含换行/回车的值输出成 KEY<TAB>b64:<base64>，本脚本
-#     还原成原字节再注入；其余值仍是 KEY<TAB>VALUE，行为不变；
+#   - 多行值与 b64: 前缀（CR 2026-12-23）：pairs 把含 LF/CR 或原文以 b64: 开头的值统一输出成
+#     KEY<TAB>b64:<base64>；本脚本严格校验 canonical base64 后还原成原字节，非法载荷 fail-closed；其余值仍是 KEY<TAB>VALUE，行为不变；
 #   - pairs 硬故障（钥匙串列举/锁故障等）整轮中止，不覆盖已有环境；
 #   - 一条都没注入成功时中止且不清洗已有环境（防止「登录后一把密钥都不在」）；
 #   - 单条 setenv 失败计数并回 11；注入清单 .injected_keys（600，只存键名）供删除时限定范围；
@@ -36,6 +36,8 @@ export AISANDBOX_ALLOW_PAIRS
 # （SKIPNUL＝2026-12-20 在役协议的含 NUL 类别；SKIPNL 为旧版多行拒发类别，保留识别以兼容旧二进制）
 SKIPLOG="${TMPDIR:-/tmp}/aisandbox-pairs.$$"
 ( umask 077; : > "$SKIPLOG" ) || { echo "无法创建临时文件：$SKIPLOG" >&2; exit 1; }
+B64TMP=$(mktemp "${TMPDIR:-/tmp}/aisandbox-b64.XXXXXX") || { echo "无法创建 b64 临时文件" >&2; exit 1; }
+/bin/chmod 600 "$B64TMP" 2>/dev/null || true
 
 /bin/mkdir -p "$REG_DIR" 2>/dev/null || true
 TMP="$STATE.$$"
@@ -45,7 +47,7 @@ FAILFILE="$STATE.fail.$$"
 SKIPFILE="$STATE.skip.$$"
 LOCKED=0
 cleanup_files() {
-  /bin/rm -f "$TMP" "$FAILFILE" "$SKIPFILE" "$SKIPLOG" \
+  /bin/rm -f "$TMP" "$FAILFILE" "$SKIPFILE" "$SKIPLOG" "$B64TMP" \
              "${STATE}.prev.$$" "${STATE}.prev.$$.u" 2>/dev/null || true
   if [ "${LOCKED:-0}" -eq 1 ]; then /bin/rmdir "$LOCKDIR" 2>/dev/null || true; fi
 }
@@ -115,19 +117,40 @@ while IFS= read -r line; do
   # 还原结果尾部接哨兵，护住 $() 会吞掉的结尾换行（PEM 等多行凭据的结尾换行属于内容）；解码失败按 setenv 失败记账。
   case "$val" in
     b64:*)
-      dec=$(printf '%s' "${val#b64:}" | /usr/bin/base64 -D 2>/dev/null && printf '%s' "$SOH")
+      payload=${val#b64:}
+      bad=0
+      case "$payload" in
+        ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=]*) bad=1 ;;
+      esac
+      if [ "$bad" -eq 0 ] && ! printf '%s' "$payload" | /usr/bin/base64 -D > "$B64TMP" 2>/dev/null; then
+        bad=1
+      fi
+      if [ "$bad" -eq 0 ]; then
+        rt=$(/usr/bin/base64 < "$B64TMP" 2>/dev/null | /usr/bin/tr -d '\012')
+        [ "$rt" = "$payload" ] || bad=1
+      fi
+      if [ "$bad" -eq 0 ] && /usr/bin/od -An -tx1 -v "$B64TMP" 2>/dev/null | /usr/bin/grep -qw '00'; then
+        bad=1
+      fi
+      if [ "$bad" -ne 0 ]; then
+        echo "b64 还原失败：$key" >&2
+        printf '%s\n' "$key" >> "$FAILFILE"
+        continue
+      fi
+      dec=$( { /bin/cat "$B64TMP"; _crc=$?; printf '%s' "$SOH"; exit "$_crc"; } )
       DRC=$?
       if [ "$DRC" -ne 0 ]; then
         echo "b64 还原失败：$key" >&2
         printf '%s\n' "$key" >> "$FAILFILE"
         continue
       fi
-      val=${dec%"$SOH"}
-      if [ -z "$val" ]; then
+      dec=${dec%"$SOH"}
+      if [ -z "$dec" ]; then
         echo "b64 还原后为空值，未注入：$key" >&2
         printf '%s\n' "$key" >> "$FAILFILE"
         continue
-      fi ;;
+      fi
+      val=$dec
   esac
   if [ "$DRY" -eq 1 ]; then INJ=$((INJ + 1)); continue; fi
   if "$LC" setenv "$key" "$val"; then
@@ -176,7 +199,11 @@ if [ -s "$PREV" ]; then
   while IFS= read -r old; do
     [ -n "$old" ] || continue
     if /usr/bin/grep -qxF "$old" "$TMP" 2>/dev/null; then continue; fi
-    if /usr/bin/grep -qxF "$old" "$FAILFILE" 2>/dev/null; then continue; fi
+    if /usr/bin/grep -qxF "$old" "$FAILFILE" 2>/dev/null; then
+      # CR 2026-12-23：旧键本轮 setenv 失败仍必须留在新清单里，供下次重试/清理兜底。
+      printf '%s\n' "$old" >> "$TMP"
+      continue
+    fi
     # X-02：本轮读不到的键保留旧环境，并继续留在清单里（下次仍可被判为「已注入」）
     if /usr/bin/grep -qxF "$old" "$SKIPFILE" 2>/dev/null; then
       printf '%s\n' "$old" >> "$TMP"

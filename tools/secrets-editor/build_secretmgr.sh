@@ -14,6 +14,7 @@ SDK_PATH=$(xcrun --show-sdk-path)
 
 # 1) 编译（固定 target + sdk，让编译器按最低系统版本把关）
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# 发布构建不传 -DDEBUG：验收解锁 MGR_UNLOCK_DELAY / acceptanceUnlock 仅在 #if DEBUG 下编译（CR 2026-12-23）。
 swiftc -O -parse-as-library -target "$DEPLOY_TARGET" -sdk "$SDK_PATH" \
   -o "$APP/Contents/MacOS/$BIN_NAME" SecretManager.swift
 "$APP/Contents/MacOS/$BIN_NAME" --selftest

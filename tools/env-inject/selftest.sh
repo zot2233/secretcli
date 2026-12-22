@@ -33,7 +33,7 @@ LC
   chmod +x "$H/.local/bin/secretcli"
 }
 run() {
-  HOME="$H" AISANDBOX_LAUNCHCTL="$H/launchctl" LC_LOG="$H/lc.log" TMPDIR="$H/tmp" \
+  HOME="$H" AISANDBOX_LAUNCHCTL="$H/launchctl" LC_LOG="$H/lc.log" TMPDIR="$H/tmp" LC_VAL="$H/lc.val" \
     EXISTS_KEYS="${EXISTS_KEYS:-}" \
     /bin/sh "$INJECT" "$@" >"$H/out" 2>"$H/err"
   RC=$?
@@ -249,6 +249,83 @@ check "14 SKIPNUL rc=11" "$(is "$RC" 11)"
 check "14 SKIPNUL 计入跳过" "$(has "K6" "$H/err")"
 check "14 SKIPNUL 清失效旧值" "$(has "unsetenv K6" "$H/lc.log")"
 check "14 SKIPNUL K4 保留" "$(has "setenv K4" "$H/lc.log")"
+
+# 15) CR 2026-12-23：原文以 b64: 开头的普通值，pairs 已包成 b64:<base64>；注入器只解一层，回得到原文
+PB64=$(printf 'b64:SGVsbG8=' | /usr/bin/base64 | /usr/bin/tr -d '\n')
+prep b64prefix <<'F'
+#!/bin/sh
+exit 0
+F
+printf '#!/bin/sh\nprintf "K1\\tb64:%s\\n"\nexit 0\n' "$PB64" > "$H/.local/bin/secretcli"
+chmod +x "$H/.local/bin/secretcli"
+cat > "$H/launchctl" <<'LC'
+#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$LC_LOG"
+if [ "$1" = setenv ]; then printf '%s' "$3" > "$LC_VAL"; fi
+exit 0
+LC
+chmod +x "$H/launchctl"
+run
+check "15 b64前缀 rc=0" "$(is "$RC" 0)"
+check "15 b64前缀 setenv K1" "$(has '^setenv K1$' "$H/lc.log")"
+printf 'b64:SGVsbG8=' > "$H/expect"
+cmp -s "$H/expect" "$H/lc.val"; check "15 b64前缀 原文逐字节" "$(is "$?" 0)"
+
+# 16) CR 2026-12-23：b64 解码保留值自带多个尾 LF（PEM 类凭据）
+prep b64tail <<'F'
+#!/bin/sh
+exit 0
+F
+printf '%s\n' '-----BEGIN TEST KEY-----' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 'LINE2' '' > "$H/expect_tail"
+TB64=$(/usr/bin/base64 < "$H/expect_tail" | /usr/bin/tr -d '\n')
+printf '#!/bin/sh\nprintf "K1\\tb64:%s\\n"\nexit 0\n' "$TB64" > "$H/.local/bin/secretcli"
+chmod +x "$H/.local/bin/secretcli"
+cat > "$H/launchctl" <<'LC'
+#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$LC_LOG"
+if [ "$1" = setenv ]; then printf '%s' "$3" > "$LC_VAL"; fi
+exit 0
+LC
+chmod +x "$H/launchctl"
+run
+check "16 b64尾LF rc=0" "$(is "$RC" 0)"
+cmp -s "$H/expect_tail" "$H/lc.val"; check "16 b64尾LF 逐字节保留" "$(is "$?" 0)"
+
+# 17) CR 2026-12-23：非法 base64 不得误解码，fail-closed 记失败并非 0
+prep b64bad <<'F'
+#!/bin/sh
+printf 'K1\tb64:!!!not-base64!!!\n'
+exit 0
+F
+run
+check "17 非法b64 rc=11" "$(is "$RC" 11)"
+check "17 非法b64 未注入" "$(is "$(cnt '^setenv ' "$H/lc.log")" 0)"
+check "17 非法b64 报键名" "$(has 'b64 还原失败：K1' "$H/err")"
+
+# 17b) CR 2026-12-23：语法合法但解码出 NUL 的 base64，也不得注入
+prep b64nul <<'F'
+#!/bin/sh
+printf 'K1\tb64:AAAA\n'
+exit 0
+F
+run
+check "17b b64含NUL rc=11" "$(is "$RC" 11)"
+check "17b b64含NUL 未注入" "$(is "$(cnt '^setenv ' "$H/lc.log")" 0)"
+check "17b b64含NUL 报键名" "$(has 'b64 还原失败：K1' "$H/err")"
+
+# 18) CR 2026-12-23：旧清单中的键本轮 setenv 失败，仍须保留在 STATE（不能只 continue 丢行）
+prep failretain <<'F'
+#!/bin/sh
+printf 'K9\tv9\nK10\tv10\n'
+exit 0
+F
+printf 'K9\n' > "$H/$STATE_REL"
+run
+check "18 setenv失败旧键 rc=11" "$(is "$RC" 11)"
+check "18 setenv失败旧键 保留K9" "$(has '^K9$' "$H/$STATE_REL")"
+check "18 setenv失败旧键 保留K10" "$(has '^K10$' "$H/$STATE_REL")"
+check "18 setenv失败旧键 清单=2" "$(is "$(cnt . "$H/$STATE_REL")" 2)"
+check "18 setenv失败旧键 未清K9" "$(is "$(cnt '^unsetenv K9' "$H/lc.log")" 0)"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"

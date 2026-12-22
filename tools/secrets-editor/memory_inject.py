@@ -14,6 +14,8 @@
     不再静默丢条，并打印「id 碰撞：… → 已分离为 …」；
   - purge 默认只删「记忆总册当前派生出的键」（have ∩ entries），非托管键只告警不删；
     确需清空整个 aisandbox-memory 服务须显式 `purge --all`（--no-backup，不可恢复）。
+2026-12-23（CR）：先解析命令与 --all；`purge --all` 不依赖记忆总册存在（逃生门），
+  默认 status/apply/purge 仍要求总册可读（缺失返回 9）。
 """
 import base64, hashlib, os, re, subprocess, sys, tempfile
 
@@ -176,7 +178,13 @@ def set_value(k, text, td):
 
 def main():
     cmd = (sys.argv[1] if len(sys.argv) > 1 else "status").lstrip("-")
-    e = entries()
+    if cmd not in ("status", "apply", "purge"):
+        print("用法：memory_inject.py status|apply|purge", file=sys.stderr)
+        return 2
+    purge_all = cmd == "purge" and "--all" in sys.argv[2:]
+    # CR 2026-12-23：purge --all 是清空整个服务的逃生门，不读取/不要求记忆总册存在；
+    # 默认 status/apply/purge 仍需先解析总册（缺失即 entries() rc=9）。
+    e = {} if purge_all else entries()
     if cmd == "status":
         have, rc, err = existing()
         if rc != 0:
@@ -185,7 +193,6 @@ def main():
         print(f"TOTAL={len(e)} INJECTED={len(set(e) & have)}")
         return 0
     if cmd == "purge":
-        purge_all = "--all" in sys.argv[2:]
         have, rc, err = existing()
         if rc != 0:
             print(f"无法确认已注入状态（list rc={rc}），未删除任何条目：{err}", file=sys.stderr)
